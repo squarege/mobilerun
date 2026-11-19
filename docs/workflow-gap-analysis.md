@@ -26,7 +26,7 @@
 - `RecoveryOutcome`、`RunResult` 结构化执行契约。
 - append-only JSONL `RunJournal`。
 - `MacroPlayer.replay_macro_result()`：fail-fast、步骤状态、恢复预算、恢复后同一步续跑、post-state 校验。
-- `ScopedRecoveryAgent`：仅允许 inspect/wait/back/唯一 selector tap/done，模型懒加载，仅异常路径调用。
+- `ScopedRecoveryAgent`：异常路径懒加载模型；当前已支持全流程背景、步骤备注、连续动作历史、回放器全部动作和经验证的步骤经验，见 [AI 恢复机制](ai-recovery.md)。
 - `WorkflowRegistry`：Macro 导入、draft、校验、版本目录、activate、运行报告和 runs 查询。
 - `mobilerun workflow` CLI：import/list/inspect/validate/activate/run/runs。
 
@@ -34,5 +34,5 @@
 
 - 未在真实 Android 设备上执行本报告中的 E2E；需要连接可控模拟器或真机验证。
 - 未实现设备池、定时调度服务、Web 管理界面和跨设备并发策略。
-- selector 恢复当前依赖可访问性树；UI 树为空时会保守失败，不会盲点截图坐标。
+- UI 树为空时可使用支持图像的模型和截图定位；实际效果仍需真机验证，缺少可验证交回状态时不能直接跳过失败步骤。
 - workflow 参数替换和测试断言仍需要按具体业务补充。

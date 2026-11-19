@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,33 @@ def _event_details(event: dict[str, Any]) -> str:
     return html.escape(json.dumps(safe, ensure_ascii=False, indent=2))
 
 
+def _decision_reason(event: dict[str, Any]) -> str:
+    reason = event.get("reason") or event.get("match_reason")
+    if reason:
+        return str(reason)
+    if event.get("event") == "recovery_llm":
+        content = str(event.get("content") or "")
+        match = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL)
+        try:
+            payload = json.loads(match.group(1) if match else content)
+            if isinstance(payload, dict):
+                return str(payload.get("reason") or "")
+        except (ValueError, TypeError):
+            pass
+        return content[:300]
+    return ""
+
+
+def _evidence_image(run_dir: Path, output: Path, value: str | None, caption: str) -> str:
+    image = _relative_asset(run_dir, output, value)
+    if not image:
+        return ""
+    escaped = html.escape(image, quote=True)
+    return (f'<figure><a href="{escaped}" target="_blank">'
+            f'<img class="thumb" src="{escaped}" alt="{caption}" loading="lazy"></a>'
+            f'<figcaption>{caption}</figcaption></figure>')
+
+
 def generate_report(run_dir: str | Path, output: str | Path) -> Path:
     """Write an HTML report and return its path."""
     run_dir = Path(run_dir)
@@ -60,19 +88,26 @@ def generate_report(run_dir: str | Path, output: str | Path) -> Path:
 
     rows = []
     for event in events:
-        image = _relative_asset(run_dir, output_path, event.get("screenshot_path"))
-        image_html = (
-            f'<a href="{html.escape(image)}" target="_blank">'
-            f'<img class="thumb" src="{html.escape(image)}" alt="step screenshot"></a>'
-            if image
-            else ""
-        )
-        step = event.get("step", "")
+        image_html = '<div class="evidence">' + _evidence_image(
+            run_dir, output_path, event.get("before_screenshot_path"), "Before action"
+        ) + _evidence_image(run_dir, output_path, event.get("screenshot_path"),
+                            "After action" if event.get("event") == "recovery_action" else "Screen") + '</div>'
+        step = event.get("step")
+        if step is None:
+            index = event.get("step_index", event.get("failed_step_index", event.get("index")))
+            step = int(index) + 1 if index is not None else ""
         label = event.get("status") or event.get("phase") or event.get("event", "")
+        if event.get("event") == "recovery_action":
+            label = "OK" if event.get("success") else "FAILED"
+        if event.get("event") == "recovery_verified":
+            label = "VERIFIED" if event.get("verified") else "FAILED"
         action = event.get("action_type", "")
-        reason = event.get("reason") or event.get("match_reason") or ""
+        if isinstance(event.get("action"), dict):
+            action = json.dumps(event["action"], ensure_ascii=False)
+        reason = _decision_reason(event)
+        kind = "recovery" if str(event.get("event", "")).startswith("recovery") else "workflow"
         rows.append(
-            "<tr>"
+            f'<tr data-kind="{kind}">'
             f"<td>{html.escape(str(step))}</td>"
             f"<td><span class=\"badge badge-{html.escape(str(label).lower())}\">{html.escape(str(label))}</span></td>"
             f"<td>{html.escape(str(event.get('event', '')))}</td>"
@@ -102,6 +137,10 @@ th,td {{ text-align:left; padding:10px; border-bottom:1px solid #374151; vertica
 pre {{ max-width:600px; max-height:300px; overflow:auto; white-space:pre-wrap; color:#cbd5e1; }}
 .thumb {{ width:120px; max-height:180px; object-fit:contain; border:1px solid #4b5563; border-radius:6px; display:block; margin-bottom:6px; }}
 details summary {{ cursor:pointer; color:#93c5fd; }}
+.evidence {{ display:flex; gap:10px; flex-wrap:wrap; }} figure {{ margin:0; }} figcaption {{ font-size:.8rem; color:#9ca3af; }}
+td {{ overflow-wrap:anywhere; max-width:600px; }}
+body.recovery-only tr[data-kind="workflow"] {{ display:none; }}
+.filter {{ display:block; margin-bottom:12px; cursor:pointer; }}
 </style></head><body><main class="wrap">
 <h1>{html.escape(title)}</h1><div class="muted">Generated from manifest, result, journal, state snapshots, and screenshots.</div>
 <section class="summary">
@@ -114,6 +153,7 @@ details summary {{ cursor:pointer; color:#93c5fd; }}
 <div class="card">Repair proposal<div class="value">{f'<a href="{html.escape(proposal_link)}">review JSON</a>' if proposal_link else '—'}</div></div>
 </section>
 <h2>Execution timeline</h2>
+<label class="filter"><input type="checkbox" onchange="document.body.classList.toggle('recovery-only',this.checked)"> Show recovery events only</label>
 <table><thead><tr><th>Step</th><th>Status</th><th>Event</th><th>Action</th><th>Reason</th><th>Evidence</th></tr></thead>
 <tbody>{''.join(rows) or '<tr><td colspan="6">No journal events found.</td></tr>'}</tbody></table>
 </main></body></html>

@@ -1,6 +1,91 @@
 import json
 
+import pytest
+from click.testing import CliRunner
+from PIL import Image, ImageFont
+
 from mobilerun.workflow.audit_report import build_audit_row, generate_audit_report
+from mobilerun.workflow.cli import workflow_cli
+
+
+def test_audit_report_formats_legacy_money_values_to_two_decimals(tmp_path):
+    (tmp_path / "manifest.json").write_text(json.dumps({"workflow_id": "audit"}))
+    (tmp_path / "result.json").write_text(json.dumps({"status": "MACRO_SUCCESS"}))
+    event = {"event": "money_verification", "label": "post_cancel_funds_check",
+             "verified": False, "calculated_value": 12.309999999999999,
+             "target_value": 13.31, "difference": -1.0000000000000018}
+    (tmp_path / "journal.jsonl").write_text(json.dumps(event) + "\n")
+
+    row = build_audit_row(tmp_path)
+    assert row["funds"] == "警告"
+    assert any("可用+总市值=12.31, 总资产=13.31, 差值=-1.00" in note for note in row["notes"])
+    assert not any("999999" in note for note in row["notes"])
+
+
+@pytest.fixture
+def report_fonts(monkeypatch):
+    # Layout tests need deterministic fonts, including on hosts without CJK fonts.
+    from mobilerun.workflow import audit_image
+    monkeypatch.setattr(audit_image, "_font", lambda size, bold=False: ImageFont.load_default(size=size))
+
+
+def test_audit_report_exports_png_with_summary_and_notes_only(tmp_path, report_fonts):
+    row = {"broker": "Example Broker", "connectivity": "通过", "ksgt": "是",
+           "funds": "警告", "order": "通过", "cancel": "通过", "conclusion": "警告",
+           "notes": ["资金差值=-39.00；" + "备注需要完整保留。" * 80],
+           "run_dir": str(tmp_path), "run_id": "private-run-marker",
+           "evidence": {"order": [{"path": "private-account-screenshot.png", "label": "private-evidence-marker"}]}}
+    output = generate_audit_report([row], tmp_path / "summary.html")
+
+    with Image.open(output.with_suffix(".png")) as picture:
+        assert picture.format == "PNG"
+        assert picture.width == 1440
+        assert picture.height > 500
+        text = picture.info["Description"]
+    assert "券商巡检汇总" in text and "备注" in text
+    assert "通过 0 / 警告 1 / 失败 0 / 未知 0" in text
+    assert row["notes"][0] in text
+    assert "关键截图证据" not in text
+    assert "private-" not in text
+
+
+def test_audit_report_keeps_html_when_image_font_is_unavailable(tmp_path, monkeypatch):
+    from mobilerun.workflow import audit_image
+
+    def no_font(*args, **kwargs):
+        raise OSError("Chinese font unavailable")
+
+    monkeypatch.setattr(audit_image, "_font", no_font)
+    (tmp_path / "empty.png").write_bytes(b"stale-image")
+    output = generate_audit_report([], tmp_path / "empty.html")
+    assert output.exists() and output.with_suffix(".json").exists()
+    assert not output.with_suffix(".png").exists()
+
+
+def test_audit_report_cli_returns_generated_image_path(tmp_path, report_fonts):
+    output = tmp_path / "share.html"
+    result = CliRunner().invoke(workflow_cli, ["--root", str(tmp_path / "workflows"),
+                                             "audit-report", "--workflow", "audit",
+                                             "--output", str(output)])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["png"] == str(output.with_suffix(".png"))
+    assert output.with_suffix(".png").is_file()
+    assert payload["rows"] == []
+
+
+def test_audit_report_uses_final_session_and_only_marks_successful_recovery(tmp_path):
+    (tmp_path / "manifest.json").write_text(json.dumps({"workflow_id": "audit"}))
+    (tmp_path / "result.json").write_text(json.dumps({"status": "FAILED"}))
+    events = [{"event": "broker_session", "selected": False}]
+    for final_selected in (True, False):
+        events_for_run = events + [{"event": "broker_session", "selected": final_selected}]
+        (tmp_path / "journal.jsonl").write_text(
+            "\n".join(json.dumps(event) for event in events_for_run) + "\n"
+        )
+        row = build_audit_row(tmp_path)
+        assert row["connectivity"] == ("通过" if final_selected else "失败")
+        assert any("会话恢复" in note for note in row["notes"]) is final_selected
 
 
 def test_audit_report_maps_journal_events_to_summary(tmp_path):

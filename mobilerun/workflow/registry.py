@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import shutil
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -13,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from mobilerun.macro.contracts import RunResult
+from mobilerun.macro.recovery_context import redact, step_intent
 from mobilerun.macro.replay import MacroPlayer
 from mobilerun.macro.state import MACRO_SCHEMA_VERSION
 from mobilerun.workflow.report import generate_report
@@ -91,7 +91,12 @@ class WorkflowRegistry:
         version = self._next_version(workflow_dir)
         version_dir = workflow_dir / "versions" / f"{version:04d}"
         version_dir.mkdir(parents=True, exist_ok=False)
-        shutil.copy2(source, version_dir / "macro.json")
+        for action in macro.get("actions", []):
+            if isinstance(action, dict):
+                action.setdefault("intent", step_intent(redact(action)))
+                action.setdefault("notes", "")
+                action.setdefault("recovery_notes", [])
+        self._write_json(version_dir / "macro.json", macro)
         metadata = {
             "workflow_schema": 1,
             "id": workflow_id,
@@ -106,8 +111,8 @@ class WorkflowRegistry:
             "policy": {
                 "on_divergence": "stop",
                 "max_recoveries": 1,
-                "max_agent_actions_per_recovery": 5,
-                "max_recovery_seconds": 45,
+                "max_agent_actions_per_recovery": 20,
+                "max_recovery_seconds": 180,
                 "state_timeout": 60,
                 "state_threshold": 0.85,
                 "allow_side_effect_retry": False,
@@ -348,9 +353,17 @@ class WorkflowRegistry:
             journal_path=str(run_dir / "journal.jsonl"),
             artifacts_dir=str(run_dir / "artifacts"),
             max_recoveries=int(policy.get("max_recoveries", 1)),
-            max_recovery_actions=int(policy.get("max_agent_actions_per_recovery", 5)),
-            max_recovery_seconds=float(policy.get("max_recovery_seconds", 45)),
+            max_recovery_actions=int(policy.get("max_agent_actions_per_recovery", 20)),
+            max_recovery_seconds=float(policy.get("max_recovery_seconds", 180)),
             app_package=(metadata.get("entry_check") or {}).get("package"),
+            recovery_memory_path=str(workflow_dir / "recovery" / "lessons.jsonl"),
+            workflow_context={
+                "id": workflow_id, "name": metadata.get("name"),
+                "version": metadata["version"], "run_id": run_id,
+                "entry_check": metadata.get("entry_check") or {},
+                "completion_check": metadata.get("completion_check") or {},
+                "parameters": manifest["parameters"],
+            },
         )
         if metadata.get("entry_check") and first_action_type != "start_app":
             entry_ok, entry_reason = await self._check_completion(player, metadata["entry_check"])
@@ -458,18 +471,18 @@ class WorkflowRegistry:
             if not event.get("success"):
                 continue
             action = event.get("action") or {}
-            kind = action.get("action")
+            kind = action.get("action_type", action.get("action"))
             if kind == "back":
                 candidates.append({"action_type": "back", "source": event})
             elif kind == "wait":
                 candidates.append(
                     {
                         "action_type": "wait",
-                        "duration": action.get("seconds", 0.5),
+                        "duration": action.get("duration", action.get("seconds", 0.5)),
                         "source": event,
                     }
                 )
-            elif kind == "tap" and isinstance(action.get("selector"), dict):
+            elif kind in {"tap", "tap_selector"} and isinstance(action.get("selector"), dict):
                 candidates.append(
                     {
                         "action_type": "tap_selector",

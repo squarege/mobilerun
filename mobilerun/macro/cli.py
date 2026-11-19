@@ -23,7 +23,7 @@ console = Console()
 
 def configure_logging(debug: bool = False):
     """Configure logging for the macro CLI."""
-    logger = logging.getLogger("mobilerun-macro")
+    logger = logging.getLogger("mobilerun.macro.cli")
     logger.handlers = []
 
     handler = logging.StreamHandler()

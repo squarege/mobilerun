@@ -5,9 +5,15 @@ from __future__ import annotations
 import base64
 import html
 import json
+import logging
 import mimetypes
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
+
+from mobilerun.workflow.audit_image import generate_audit_image
+
+logger = logging.getLogger(__name__)
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -41,6 +47,28 @@ def _column(events: list[dict[str, Any]], event_name: str, phase: str | None = N
     return "通过" if all(event.get("verified", event.get("selected", False)) for event in matches) else "失败"
 
 
+def _connectivity(events: list[dict[str, Any]]) -> tuple[str, bool]:
+    """Connectivity reflects the final session outcome. Earlier failed
+    attempts are the recovery path, not a failed inspection."""
+    matches = [event for event in events if event.get("event") == "broker_session"]
+    if not matches:
+        return "—", False
+    established = bool(matches[-1].get("selected", False))
+    recovered = established and any(not event.get("selected", False) for event in matches[:-1])
+    return ("通过" if established else "失败"), recovered
+
+
+def _money_text(value: Any) -> str:
+    try:
+        rounded = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if not rounded.is_finite():
+            return "—"
+        # Old float journals can contain tiny negative errors around zero.
+        return f"{abs(rounded) if rounded == 0 else rounded:.2f}"
+    except (InvalidOperation, ValueError, TypeError):
+        return "—"
+
+
 def _funds(events: list[dict[str, Any]]) -> tuple[str, list[str]]:
     checks = [event for event in events if event.get("event") == "money_verification"]
     if not checks:
@@ -49,10 +77,12 @@ def _funds(events: list[dict[str, Any]]) -> tuple[str, list[str]]:
     for event in checks:
         if event.get("verified"):
             continue
-        calculated = event.get("calculated_value")
-        target = event.get("target_value")
-        difference = event.get("difference")
+        calculated = _money_text(event.get("calculated_value"))
+        target = _money_text(event.get("target_value"))
+        difference = _money_text(event.get("difference"))
         label = event.get("label") or "资金核算"
+        label = {"pre_order_funds_check": "下单前资金核对",
+                 "post_cancel_funds_check": "撤单后资金核对"}.get(label, label)
         notes.append(f"{label}: 可用+总市值={calculated}, 总资产={target}, 差值={difference}")
     return ("通过" if all(event.get("verified") for event in checks) else "警告"), notes
 
@@ -202,12 +232,14 @@ def build_audit_row(run_dir: str | Path) -> dict[str, Any]:
     parameters = manifest.get("parameters") or {}
     broker_name = parameters.get("broker_name") or parameters.get("broker_id") or manifest.get("workflow_id", "—")
     funds, _ = _funds(events)
-    connectivity = _column(events, "broker_session")
+    connectivity, session_recovered = _connectivity(events)
     order = _column(events, "order_status_verification", "pending")
     cancel = _column(events, "order_status_verification", "cancelled")
     route = _route(events)
     result_status = result.get("status")
     notes = _abnormal_notes(events, connectivity, route, funds, order, cancel, result_status)
+    if session_recovered:
+        notes.append("会话恢复：首次券商会话未建立，恢复重试后成功")
     evidence = _evidence_screenshots(run_dir, events)
     inferred_unknown = _side_effect_unknown(events, result_status)
     if inferred_unknown:
@@ -305,5 +337,16 @@ body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:
 <h2>关键截图证据</h2>{''.join(evidence_cards) or '<p class="muted">没有截图证据</p>'}
 <h3>备注</h3><ul>{note_html}</ul></body></html>"""
     output.write_text(content, encoding="utf-8")
-    output.with_suffix(".json").write_text(json.dumps({"passed": passed, "warnings": warnings, "failed": failed, "unknown": unknown, "total": len(rows), "rows": rows}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    summary = {"passed": passed, "warnings": warnings, "failed": failed,
+               "unknown": unknown, "total": len(rows), "rows": rows}
+    output.with_suffix(".json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    image_path = output.with_suffix(".png")
+    image_path.unlink(missing_ok=True)
+    try:
+        generate_audit_image(rows, image_path, summary=summary)
+    except OSError as exc:
+        # An optional font/image failure must not discard audit evidence or
+        # change the outcome of an inspection that already submitted an order.
+        image_path.unlink(missing_ok=True)
+        logger.warning("PNG export unavailable; HTML/JSON reports were saved: %s", exc)
     return output

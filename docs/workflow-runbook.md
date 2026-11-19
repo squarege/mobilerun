@@ -63,9 +63,23 @@ mobilerun workflow run order-search --param query=手机 --param environment=sta
 mobilerun workflow run order-search --on-divergence recover
 ```
 
-恢复 Agent 仅允许检查状态、等待、返回和点击唯一可访问性节点。恢复成功后必须重新匹配失败步骤的前置状态，代码确认通过后才会继续 Macro。验证码、支付确认、未知副作用或超过预算时会停止并返回结构化失败结果。
+恢复 Agent 会接收整体目标、完整步骤目录、当前分岔、步骤备注、已验证经验和本次恢复的操作历史。它可以使用回放执行器支持的全部设备及业务动作，包括坐标/selector 点击、滑动、输入、应用启停和 `type_secret`。恢复可以回到失败步骤的前置状态，也可以完成该步骤后交回执行器；两条路径都需要代码验证，模型声明完成不能直接续跑。仅有包名的状态不能证明步骤已经完成。未知副作用仍停止并等待核查。
+
+新导入的工作流默认每次恢复最多 20 个动作、180 秒；已有版本显式设置的预算保持有效。每个动作支持 `intent`、`notes` 和 `recovery_notes`，已验证恢复经验保存到本地 `workflows/<id>/recovery/lessons.jsonl`，后续在相同动作契约分岔时自动注入。字段示例、验证规则及与全 AI 模式的区别见 [AI 恢复机制](ai-recovery.md)。
 
 正常路径不调用 LLM；模型调用数记录在 `result.json` 中。
+
+会话导航会先等待可识别的交易入口、券商列表或登录控件，默认最多 15 秒；
+`ensure_broker_session` 的 `session_ready_seconds` 和 `session_poll_seconds` 可设置等待预算和轮询间隔。
+未识别到券商列表时不会滚动，等待超时会记录 `session_ui_not_ready`。
+
+`verify_order_status` 支持 `status_wait_seconds` 和 `status_poll_seconds`，用于只读等待委托或撤单状态到达终态。
+默认等待为 0 秒，已有工作流可显式启用；`refresh_retries` 控制唯一刷新按钮的点击次数（默认 1 次，上限 3 次）。
+这些操作只刷新或读取状态，不会重复提交订单或撤单，也不会把中间态视为完成。
+当同一标的出现多条记录时，只检查最上方的目标行，防止旧委托的状态替本次检查通过。
+
+指定输入目标坐标的 `input_text` 和 `input_node_text` 会先从已观测状态中识别目标输入框的稳定标识，输入后按同一控件核对文字；键盘或页面重排导致输入框移动时，不再按旧坐标误判。控件在过渡态中暂时消失或不唯一时，会只读等待其稳定，`target_ready_seconds` 默认 3 秒、上限 10 秒，超时停止。缺少稳定标识时保留坐标核对。
+只有清空重填的输入允许再尝试一次；已识别的输入框会按最新位置重新聚焦，控件缺失或不唯一时停止，不在旧坐标盲重试。第二次仍核对失败就停止，不进入后续提交步骤。
 
 ## 6. 执行日志和回顾
 
@@ -87,7 +101,7 @@ mobilerun workflow report order-search --run-id <run-id>
 
 不传 `--run-id` 时使用最近一次运行。报告默认写入对应运行目录的 `report.html`，可以直接在浏览器中打开，查看每一步的动作、状态、匹配结果、恢复记录和截图。
 
-恢复链路会记录 `recovery_start`、`recovery_prompt`、`recovery_llm`、`recovery_action` 和 `recovery_state` 事件。候选修复只写入 `repair_proposal.json`，默认 `auto_publish` 为 `false`；审核者需要确认前置状态、动作副作用和重复可行性后，再把候选动作导入新版本并重新验证。
+恢复链路会记录 `recovery_start`、`recovery_prompt`、`recovery_llm`、`recovery_action_started`、`recovery_action`、`recovery_state` 和 `recovery_verified` 等事件。动作发起前先写入意图及截图，动作后保存执行结果和截图；不同恢复尝试使用独立文件名。HTML 报告支持只看恢复事件、直接查看决策说明和并排比较动作前后画面。`recovery_prompt` 保存实际文本及 `image_attached`，可以核对模型究竟收到了哪些内容。候选修复只写入 `repair_proposal.json`，默认 `auto_publish` 为 `false`；审核者需要确认前置状态、动作副作用和重复可行性后，再把候选动作导入新版本并重新验证。
 
 ## 7. 领域工作流附录
 
@@ -128,3 +142,22 @@ mobilerun workflow activate <workflow-id> --version <new-version>
 ## 9. 本地工作流说明
 
 需要业务术语、profile 字段和运行命令时，优先读取目标工作流目录中的说明和本地配置，再使用对应的 Agent skill 执行。这样通用引擎文档不会随着某个业务工作流的状态文本或检查表变化而膨胀。
+
+## 10. 审计汇总与分享图片
+
+`workflow audit-report` 和 `workflow broker-run` 的审计汇总会同时生成同名 HTML、JSON、PNG。
+HTML 保留完整证据；PNG 仅包含汇总表和备注，可作为群聊分享图片，备注自动换行并完整保留。
+资金核算按分使用十进制数计算，报告中的金额与差值固定显示两位小数，既有浮点日志也按此格式展示。
+
+```bash
+uv run mobilerun workflow audit-report \
+  --workflow inspection \
+  --run inspection:<run-id>
+```
+
+命令返回的 `png` 字段是图片路径；单次巡检结果的 `details.audit_summary_png` 指向对应图片。
+同一日期的多份报告仍使用递增后缀，三个文件保持相同文件名主体。
+
+图片导出使用本地中文字体。macOS 和 Windows 会自动查找系统字体；Linux 可安装 Noto Sans CJK，
+也可以设置 `MOBILERUN_REPORT_FONT` 指向本地字体文件。
+如果字体不可用，会提示 PNG 导出失败并保留 HTML/JSON 和原巡检结果，图片路径返回 `null`。

@@ -1,0 +1,223 @@
+"""Regression coverage for delayed session UI, order status, and text entry."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from mobilerun.macro.replay import MacroPlayer
+
+PREFIX = "com.hexin.plat.android:id/"
+
+
+def _node(text, y, resource_id=""):
+    return {
+        "text": text,
+        "resource_id": resource_id,
+        "bounds": {"left": 10, "top": y, "right": 200, "bottom": y + 40,
+                   "center_x": 105, "center_y": y + 20},
+    }
+
+
+def _player(tmp_path, states):
+    driver = SimpleNamespace(tap=AsyncMock(return_value=True),
+                             swipe=AsyncMock(return_value=True),
+                             input_text=AsyncMock(return_value=True))
+    player = MacroPlayer(journal_path=str(tmp_path / "journal.jsonl"))
+    player._initialize_driver = AsyncMock(return_value=driver)
+    player.get_current_state_snapshot = AsyncMock(side_effect=states)
+    return player, driver
+
+
+def test_session_waits_for_navigation_before_scrolling(tmp_path):
+    trade = {"nodes": [_node("交易", 2200, PREFIX + "title")]}
+    account = {"nodes": [_node("账户", 100, PREFIX + "account_info_view")]}
+    broker = {"nodes": [_node("Example Broker", 300, PREFIX + "wt_multi_data_item_qs_name")]}
+    logged_in = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
+    player, driver = _player(tmp_path, [{"nodes": []}, trade, account, broker, logged_in])
+    action = {"broker_name": "Example Broker", "session_ready_seconds": 1,
+              "session_poll_seconds": 0, "settle_seconds": 0,
+              "login_poll_seconds": 0, "max_broker_scrolls": 0}
+
+    assert asyncio.run(player._ensure_broker_session(action)) is True
+    driver.swipe.assert_not_awaited()
+    assert driver.tap.await_count == 3
+
+
+def test_session_never_scrolls_unrecognized_screen(tmp_path):
+    player, driver = _player(tmp_path, [{"nodes": [_node("News", 100)]}])
+    action = {"broker_name": "Example Broker", "session_ready_seconds": 0,
+              "max_broker_scrolls": 12, "login_settle_polls": 1,
+              "login_poll_seconds": 0}
+
+    assert asyncio.run(player._ensure_broker_session(action)) is False
+    driver.swipe.assert_not_awaited()
+    driver.tap.assert_not_awaited()
+    events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    assert events[-1]["reason"] == "session_ui_not_ready"
+
+
+def test_cancel_status_waits_without_repeating_cancel(tmp_path):
+    waiting = {"nodes": [_node("Example ETF", 500), _node("已报待撤(基金)", 550)]}
+    cancelled = {"nodes": [_node("Example ETF", 500), _node("全部撤单(基金)", 550)]}
+    player, driver = _player(tmp_path, [cancelled])
+    action = {"action_type": "verify_order_status", "phase": "cancelled",
+              "target_texts": "Example ETF", "status_texts": "全部撤单(*)",
+              "status_wait_seconds": 1, "status_poll_seconds": 0}
+
+    assert asyncio.run(player.replay_action(action, current_state=waiting)) is True
+    driver.tap.assert_not_awaited()
+    event = json.loads((tmp_path / "journal.jsonl").read_text().splitlines()[-1])
+    assert event["observed_statuses"] == ["全部撤单(基金)"]
+
+
+def test_old_cancelled_row_does_not_prove_current_order_cancelled(tmp_path):
+    state = {"nodes": [_node("Example ETF", 500), _node("已报待撤(基金)", 550),
+                       _node("Example ETF", 900), _node("全部撤单(基金)", 950)]}
+    player, driver = _player(tmp_path, [])
+    action = {"action_type": "verify_order_status", "phase": "cancelled",
+              "target_texts": "Example ETF", "status_texts": "全部撤单(*)",
+              "refresh_retries": 0, "status_wait_seconds": 0}
+
+    assert asyncio.run(player.replay_action(action, current_state=state)) is False
+    driver.tap.assert_not_awaited()
+    event = json.loads((tmp_path / "journal.jsonl").read_text().splitlines()[-1])
+    assert event["observed_candidates"] == ["已报待撤(基金)"]
+
+
+@pytest.mark.parametrize("action_type", ["input_text", "input_node_text"])
+def test_failed_second_input_verification_stops_before_submission(tmp_path, action_type):
+    wrong = {"nodes": [_node("wrong", 100)]}
+    player, driver = _player(tmp_path, [wrong, wrong])
+    action = {"action_type": action_type, "text": "expected", "clear": True,
+              "target_x": 100, "target_y": 120, "settle_seconds": 0,
+              "source_selector": {"resource_id": "source"}}
+    source = {"nodes": [_node("expected", 500, "source")]}
+
+    assert asyncio.run(player.replay_action(action, current_state=source)) is False
+    assert driver.input_text.await_count == 2
+
+
+def test_nonclearing_input_does_not_append_on_retry(tmp_path):
+    player, driver = _player(tmp_path, [{"nodes": [_node("partial", 100)]}])
+    action = {"action_type": "input_text", "text": "expected", "clear": False,
+              "target_x": 100, "target_y": 120, "settle_seconds": 0}
+
+    assert asyncio.run(player.replay_action(action)) is False
+    assert driver.input_text.await_count == 1
+
+
+def test_dark_observation_channel_fails_fast(tmp_path):
+    player, driver = _player(tmp_path, [{"nodes": []}] * 6)
+    action = {"broker_name": "Example Broker", "session_ready_seconds": 60,
+              "session_poll_seconds": 0, "state_degraded_polls": 4}
+
+    assert asyncio.run(player._ensure_broker_session(action)) is False
+    driver.tap.assert_not_awaited()
+    assert player.get_current_state_snapshot.await_count == 4
+    events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    reasons = [e["reason"] for e in events if e["event"] == "broker_session"]
+    assert reasons == ["state_observation_degraded"]
+
+
+def test_tap_then_dark_channel_stops_polling(tmp_path):
+    broker = {"nodes": [_node("Example Broker", 300, PREFIX + "wt_multi_data_item_qs_name")]}
+    player, driver = _player(tmp_path, [broker] + [{"nodes": []}] * 4)
+    action = {"broker_name": "Example Broker", "session_ready_seconds": 30,
+              "session_poll_seconds": 0, "settle_seconds": 0,
+              "login_poll_seconds": 0, "login_settle_polls": 10,
+              "state_degraded_polls": 4, "max_broker_scrolls": 0}
+
+    assert asyncio.run(player._ensure_broker_session(action)) is False
+    assert driver.tap.await_count == 1
+    assert player.get_current_state_snapshot.await_count == 5
+    events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    degraded = [e for e in events if e.get("reason") == "state_observation_degraded"]
+    not_ready = [e for e in events if e.get("reason") == "session_ui_not_ready"]
+    assert len(degraded) == 1
+    assert not_ready == []
+
+
+def test_timeout_event_records_observed_evidence(tmp_path):
+    news = {"nodes": [_node("News", 100)], "phone_state": {"packageName": "com.other.app"}}
+    player, driver = _player(tmp_path, [news])
+    action = {"broker_name": "Example Broker", "session_ready_seconds": 0,
+              "max_broker_scrolls": 12, "login_settle_polls": 1, "login_poll_seconds": 0}
+
+    assert asyncio.run(player._ensure_broker_session(action)) is False
+    driver.tap.assert_not_awaited()
+    events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    event = [e for e in events if e.get("reason") == "session_ui_not_ready"][-1]
+    assert event["observed_node_count"] == 1
+    assert event["observed_package"] == "com.other.app"
+    assert event["ready_node_count"] == 0
+
+
+def test_stalled_readiness_pokes_app_to_foreground(tmp_path):
+    shell = AsyncMock(return_value="")
+    driver = SimpleNamespace(tap=AsyncMock(return_value=True),
+                             swipe=AsyncMock(return_value=True),
+                             input_text=AsyncMock(return_value=True),
+                             device=SimpleNamespace(shell=shell))
+    player = MacroPlayer(journal_path=str(tmp_path / "journal.jsonl"),
+                         delay_between_actions=0, app_package="com.example.app")
+    player._initialize_driver = AsyncMock(return_value=driver)
+    busy = {"nodes": [_node("Busy", 100)]}
+    ready = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
+    player.get_current_state_snapshot = AsyncMock(side_effect=[busy] * 6 + [ready])
+    action = {"broker_name": "Example Broker", "session_ready_seconds": 60,
+              "session_poll_seconds": 0, "poke_at_poll": 3,
+              "poke_settle_seconds": 0, "login_poll_seconds": 0}
+
+    assert asyncio.run(player._ensure_broker_session(action)) is True
+    assert shell.await_count == 2
+    invoked = shell.await_args_list[0].args[0]
+    assert "monkey -p com.example.app" in invoked
+
+
+def test_full_page_broker_selection_list_picks_broker(tmp_path):
+    home = {"nodes": [_node("交易", 2200, PREFIX + "title")]}
+    selection = {"nodes": [_node("", 0, PREFIX + "sales_list"),
+                           _node("Example Broker", 600,
+                                 PREFIX + "tv_wt_qs_list_item_label_title")]}
+    broker_page = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
+    player, driver = _player(tmp_path, [home, selection, broker_page])
+    action = {"broker_name": "Example Broker", "session_ready_seconds": 5,
+              "session_poll_seconds": 0, "settle_seconds": 0,
+              "login_poll_seconds": 0, "login_settle_polls": 1,
+              "max_broker_scrolls": 12}
+
+    assert asyncio.run(player._ensure_broker_session(action)) is True
+    assert driver.tap.await_count == 2
+    driver.swipe.assert_not_awaited()
+    events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    final = [e for e in events if e["event"] == "broker_session" and e.get("reason") is None][-1]
+    assert final["selected"] is True
+    assert final["login_required"] is False
+
+
+def test_edge_sitting_broker_card_is_nudged_before_tap(tmp_path):
+    def row(y):
+        return _node("Example Broker", y, PREFIX + "tv_wt_qs_list_item_label_title")
+
+    home = {"nodes": [_node("交易", 2200, PREFIX + "title")]}
+    selection_edge = {
+        "nodes": [_node("", 0, PREFIX + "sales_list"), row(2250)],
+        "screen": {"width": 1080, "height": 2400},
+    }
+    selection_middle = {
+        "nodes": [_node("", 0, PREFIX + "sales_list"), row(600)],
+        "screen": {"width": 1080, "height": 2400},
+    }
+    broker_page = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
+    player, driver = _player(tmp_path, [home, selection_edge, selection_middle, broker_page])
+    action = {"broker_name": "Example Broker", "session_ready_seconds": 5,
+              "session_poll_seconds": 0, "settle_seconds": 0,
+              "login_poll_seconds": 0, "login_settle_polls": 1,
+              "max_broker_scrolls": 12}
+
+    assert asyncio.run(player._ensure_broker_session(action)) is True
+    driver.swipe.assert_awaited_once()
+    assert driver.tap.await_count == 2

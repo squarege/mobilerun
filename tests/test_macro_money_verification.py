@@ -52,6 +52,22 @@ def test_verify_money_sum_passes_and_journals_evidence(tmp_path):
     assert event["verified"] is True
 
 
+@pytest.mark.parametrize("target, expected_difference, verified", [("0.29", 0.01, True), ("0.28", 0.02, False)])
+def test_money_sum_uses_exact_cents_at_tolerance_boundary(tmp_path, target, expected_difference, verified):
+    journal = tmp_path / "journal.jsonl"
+    player = MacroPlayer(journal_path=str(journal))
+    state = _state()
+    state["nodes"][0]["text"] = "0.10"
+    state["nodes"][1]["text"] = "0.20"
+    state["nodes"][2]["text"] = target
+
+    assert asyncio.run(player.replay_action(_action(), current_state=state)) is verified
+    event = json.loads(journal.read_text().splitlines()[-1])
+    assert event["calculated_value"] == 0.30
+    assert event["difference"] == expected_difference
+    assert event["verified"] is verified
+
+
 def test_verify_money_sum_fails_beyond_tolerance(tmp_path):
     journal = tmp_path / "journal.jsonl"
     player = MacroPlayer(journal_path=str(journal))

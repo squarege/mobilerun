@@ -51,6 +51,27 @@ Use an explicit device on every run:
 
 Never expose credentials, tokens, or secret values in the report. Do not commit screenshots or raw UI dumps unless the user explicitly requests them.
 
+## Observation channel degradation (Portal accessibility)
+
+The Portal accessibility service goes stale after long sessions, repeated app force-stops, or memory pressure; emulators are more prone than real devices. The treacherous part: `doctor` can pass between runs while the channel degrades during a run, and the screen looks normal while dumps are empty, partial, or from the wrong page. Symptom signatures in `journal.jsonl`:
+
+- `state_observation_degraded` — the channel returned repeated node-less snapshots and the run failed fast by design; the infrastructure, not the workflow, is at fault.
+- `session_ui_not_ready` events whose `observed_node_count` is 0, or whose node count contradicts the screenshot (a tree missing ids/texts that are plainly visible on screen).
+- Readiness timeouts with `ready_node_count: 0` persisting across the whole window while a screenshot proves the expected page is displayed.
+
+Diagnose before touching anything: compare `artifacts/screenshots/` against `artifacts/states/*.json` for the failed step. Screen normal + tree empty/partial/wrong-page means the observation channel; classify the run as an infrastructure/observation failure, never retry a side effect, and restore before rerunning.
+
+Restore the channel (verified recipe; both steps are required):
+
+```bash
+scripts/portal_recover.sh <serial>
+uv run mobilerun doctor --device <serial>   # must be all green before rerunning
+```
+
+The script toggles `enabled_accessibility_services` (forces Android to destroy and rebuild the service) and then force-stops and relaunches the Portal app (drops its stale connection state). Restarting the Portal app alone is not enough; toggling the setting alone leaves the app serving stale dumps.
+
+Prevention: require doctor before every run; rebind before long demo or batch sessions; give the emulator more RAM and avoid snapshot-resume boots; prefer a fresh `start_app` as the workflow's first action so no stale activity survives between runs.
+
 ## Execution modes
 
 ### No-AI correction

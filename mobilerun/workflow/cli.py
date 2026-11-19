@@ -193,6 +193,8 @@ def broker_run(ctx, workflow_id, broker_id, profile_path, version, device, on_di
         generate_audit_report(rows, summary_path)
         result.details["audit_summary_path"] = str(summary_path)
         result.details["audit_summary_json"] = str(summary_path.with_suffix(".json"))
+        image_path = summary_path.with_suffix(".png")
+        result.details["audit_summary_png"] = str(image_path) if image_path.exists() else None
         Path(result.details["run_dir"], "result.json").write_text(json.dumps(result.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     click.echo(json.dumps(result.as_dict(), ensure_ascii=False, indent=2))
     if not result.success:
@@ -240,12 +242,15 @@ def audit_report(ctx, workflow_ids, run_refs, output):
         stem = datetime.now().strftime("%Y-%m-%d")
         output_path = workflow_dir / f"{stem}.html"
         suffix = 2
-        while output_path.exists() or output_path.with_suffix(".json").exists():
+        while any(output_path.with_suffix(suffix).exists() for suffix in (".html", ".json", ".png")):
             output_path = workflow_dir / f"{stem}_{suffix:02d}.html"
             suffix += 1
         output = str(output_path)
     report = generate_audit_report(rows, output)
-    click.echo(json.dumps({"report": str(report), "json": str(report.with_suffix('.json')), "rows": rows}, ensure_ascii=False, indent=2))
+    image_path = report.with_suffix(".png")
+    click.echo(json.dumps({"report": str(report), "json": str(report.with_suffix('.json')),
+                           "png": str(image_path) if image_path.exists() else None,
+                           "rows": rows}, ensure_ascii=False, indent=2))
 
 
 @workflow_cli.command("scan")

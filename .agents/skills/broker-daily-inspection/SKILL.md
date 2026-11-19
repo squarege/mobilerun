@@ -90,7 +90,7 @@ uv run mobilerun workflow broker-run \
 The workflow should perform these checks in order:
 
 1. Force-start the target app and converge from the home page to the trading tab.
-2. Accept an existing target-broker session or select and log in to the target broker; if the broker card is offscreen, use bounded list scrolling and stop when the list no longer moves.
+2. Accept an existing target-broker session or select and log in to the target broker. Two broker-list forms exist: the added-account list and a full-page broker selection list with a search box that appears when the trading tab is opened without a broker session for the day — both are handled (bounded list scrolling, stop when the list no longer moves). The workflow starts with a fresh `start_app` so no stale app state survives between runs.
 3. Capture broker-session evidence.
 4. Enter holdings and verify `available + market_value ~= total_assets` in code, before the order; record a mismatch and continue so the final report can show it.
 5. Open buy, inject stock code and quantity, and select the visible lower-limit/limit-down price.
@@ -174,6 +174,15 @@ On failure:
 4. Run `uv run mobilerun workflow scan --workflow broker-daily-inspection` when anomaly indexing is needed.
 5. Use static repair planning first. Any proposed workflow repair remains a draft until reviewed, validated, replayed, and explicitly activated.
 6. Keep lessons and scan state local; do not paste concrete run evidence into tracked docs.
+
+### Observation channel failures (Portal accessibility)
+
+Recognize these journal signatures before classifying a failure as UI divergence:
+
+- `state_observation_degraded` — the accessibility channel returned repeated node-less snapshots; infrastructure fault, the workflow never got a fair read.
+- `session_ui_not_ready` whose `observed_node_count` is 0, or whose node list contradicts the step screenshot (ids/texts plainly on screen are missing from the tree).
+
+When either appears: compare the step screenshot with the step state JSON, classify as device/Portal observation failure, stop, and restore the channel with `scripts/portal_recover.sh <serial>` followed by a fully green `uv run mobilerun doctor --device <serial>` before rerunning. The full degradation playbook lives in the mobilerun-workflow-runner skill. Never retry a side effect while the channel is unhealthy.
 
 ## Commit and push
 
