@@ -463,6 +463,7 @@ def test_import_populates_step_notes_and_preserves_authored_intent(tmp_path):
     assert macro["actions"][0]["notes"] == "Can load slowly"
     assert macro["actions"][0]["recovery_notes"] == []
     assert metadata["policy"]["max_agent_actions_per_recovery"] == 20
+    assert metadata["policy"]["max_recovery_seconds"] == 300
 
 
 def test_completion_checks_distinct_ui_even_when_matcher_accepts_shared_resource_ids(tmp_path):

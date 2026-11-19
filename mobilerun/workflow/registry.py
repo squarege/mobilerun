@@ -112,7 +112,7 @@ class WorkflowRegistry:
                 "on_divergence": "stop",
                 "max_recoveries": 1,
                 "max_agent_actions_per_recovery": 20,
-                "max_recovery_seconds": 180,
+                "max_recovery_seconds": 300,
                 "state_timeout": 60,
                 "state_threshold": 0.85,
                 "allow_side_effect_retry": False,
@@ -354,7 +354,7 @@ class WorkflowRegistry:
             artifacts_dir=str(run_dir / "artifacts"),
             max_recoveries=int(policy.get("max_recoveries", 1)),
             max_recovery_actions=int(policy.get("max_agent_actions_per_recovery", 20)),
-            max_recovery_seconds=float(policy.get("max_recovery_seconds", 180)),
+            max_recovery_seconds=float(policy.get("max_recovery_seconds", 300)),
             app_package=(metadata.get("entry_check") or {}).get("package"),
             recovery_memory_path=str(workflow_dir / "recovery" / "lessons.jsonl"),
             workflow_context={

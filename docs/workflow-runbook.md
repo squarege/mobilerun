@@ -65,7 +65,7 @@ mobilerun workflow run order-search --on-divergence recover
 
 恢复 Agent 会接收整体目标、完整步骤目录、当前分岔、步骤备注、已验证经验和本次恢复的操作历史。它可以使用回放执行器支持的全部设备及业务动作，包括坐标/selector 点击、滑动、输入、应用启停和 `type_secret`。恢复可以回到失败步骤的前置状态，也可以完成该步骤后交回执行器；两条路径都需要代码验证，模型声明完成不能直接续跑。仅有包名的状态不能证明步骤已经完成。未知副作用仍停止并等待核查。
 
-新导入的工作流默认每次恢复最多 20 个动作、180 秒；已有版本显式设置的预算保持有效。每个动作支持 `intent`、`notes` 和 `recovery_notes`，已验证恢复经验保存到本地 `workflows/<id>/recovery/lessons.jsonl`，后续在相同动作契约分岔时自动注入。字段示例、验证规则及与全 AI 模式的区别见 [AI 恢复机制](ai-recovery.md)。
+新导入的工作流默认每次恢复最多 20 个动作、300 秒；已有版本显式设置的预算保持有效。每个动作支持 `intent`、`notes` 和 `recovery_notes`，已验证恢复经验保存到本地 `workflows/<id>/recovery/lessons.jsonl`，后续在相同动作契约分岔时自动注入。字段示例、验证规则及与全 AI 模式的区别见 [AI 恢复机制](ai-recovery.md)。
 
 正常路径不调用 LLM；模型调用数记录在 `result.json` 中。
 

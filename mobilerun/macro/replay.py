@@ -64,7 +64,7 @@ class MacroPlayer:
         artifacts_dir: Optional[str] = None,
         max_recoveries: int = 1,
         max_recovery_actions: int = 20,
-        max_recovery_seconds: float = 180.0,
+        max_recovery_seconds: float = 300.0,
         app_package: Optional[str] = None,
         recovery_memory_path: Optional[str] = None,
         workflow_context: Optional[Dict[str, Any]] = None,
