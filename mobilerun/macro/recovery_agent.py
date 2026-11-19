@@ -11,6 +11,10 @@ from typing import Any, Dict
 
 from llama_index.core.base.llms.types import ChatMessage, ImageBlock, TextBlock
 
+from mobilerun.agent.providers.model_capabilities import (
+    CAPABILITY_KWARGS,
+    resolve_model_capabilities,
+)
 from mobilerun.agent.utils.llm_picker import load_llm
 from mobilerun.config_manager.loader import ConfigLoader
 from mobilerun.macro.contracts import RecoveryOutcome
@@ -492,13 +496,38 @@ class ScopedRecoveryAgent:
         return ChatMessage(role="user", content=prompt)
 
     def _supports_images(self) -> bool:
+        """Whether the configured recovery model should receive screenshots.
+
+        Capability-based, not provider-name-based: a ZAI GLM or a Magpie-gated
+        multimodal model rides the OpenAILike transport but does accept
+        images. Only unverified generic endpoints fall back to text.
+        """
         provider = self.player.provider
         if provider:
             return provider not in {"OpenAILike", "DeepSeek"}
         try:
-            config = ConfigLoader.load(self.player.config_path)
+            config_path = self.player.config_path
+            if config_path is None:
+                config_path = str(ConfigLoader.get_user_config_path())
+            config = ConfigLoader.load(config_path)
             profile = config.llm_profiles.get("fast_agent")
-            return bool(profile and profile.provider not in {"OpenAILike", "DeepSeek"})
+            if profile is None:
+                return False
+            if profile.provider == "DeepSeek":
+                return False
+            if profile.provider != "OpenAILike":
+                return True
+            profile_kwargs = profile.kwargs or {}
+            explicit = {
+                key: profile_kwargs[key] for key in CAPABILITY_KWARGS if key in profile_kwargs
+            }
+            capabilities = resolve_model_capabilities(
+                str(profile.model or ""),
+                provider_family=profile.provider_family,
+                explicit=explicit,
+                api_base=profile.api_base or profile.base_url,
+            )
+            return capabilities.supports_images
         except Exception:
             return False
 

@@ -55,6 +55,10 @@ class LLMProfile:
             result["tool_protocol"] = "dsml"
         if self.credential_path:
             result["credential_path"] = self.credential_path
+        # Capability and gateway resolution in the loader keys off the family
+        # (ZAI vs a generic OpenAI-compatible endpoint vs a Magpie gateway).
+        if self.provider_family:
+            result["provider_family"] = self.provider_family
         # Merge additional kwargs
         result.update(self.kwargs)
         # OAuth providers handle auth via credential files, not API keys.

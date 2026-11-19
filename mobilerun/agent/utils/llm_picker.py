@@ -37,6 +37,10 @@ from mobilerun.agent.providers.minimax import (
     is_minimax_base_url,
     warn_if_legacy_minimax_endpoint,
 )
+from mobilerun.agent.providers.model_capabilities import (
+    CAPABILITY_KWARGS,
+    resolve_model_capabilities,
+)
 from mobilerun.agent.providers.registry import (
     GEMINI_API_DEFAULT_MODEL,
     GEMINI_UNSUPPORTED_SAMPLING_PARAMS,
@@ -195,9 +199,7 @@ def _prepare_ollama_kwargs(kwargs: dict[str, Any], llm_class: Any) -> dict[str, 
             except (TypeError, ValueError):
                 valid_max_tokens = None
         if valid_max_tokens is None:
-            logger.warning(
-                f"Ignoring non-integer max_tokens={max_tokens!r} for Ollama."
-            )
+            logger.warning(f"Ignoring non-integer max_tokens={max_tokens!r} for Ollama.")
         elif "num_predict" in additional_kwargs:
             if additional_kwargs["num_predict"] != valid_max_tokens:
                 logger.warning(
@@ -226,9 +228,7 @@ def _prepare_ollama_kwargs(kwargs: dict[str, Any], llm_class: Any) -> dict[str, 
             continue
         if key not in _warned_ollama_kwargs:
             _warned_ollama_kwargs.add(key)
-            logger.warning(
-                f"Ollama does not accept the {key!r} option; it will be ignored."
-            )
+            logger.warning(f"Ollama does not accept the {key!r} option; it will be ignored.")
 
     return kwargs
 
@@ -276,8 +276,7 @@ def _load_openai_responses(*, grok: bool = False, **kwargs: Any) -> LLM:
                 return
             if not isinstance(reasoning, dict):
                 raise ValueError(
-                    f"{model} reasoning must be a mapping with an optional "
-                    "'effort' value."
+                    f"{model} reasoning must be a mapping with an optional 'effort' value."
                 )
             effort = reasoning.get("effort")
             if effort is None:
@@ -300,8 +299,7 @@ def _load_openai_responses(*, grok: bool = False, **kwargs: Any) -> LLM:
         ) -> dict[str, Any]:
             sanitized = dict(payload)
             unsupported = (
-                OPENAI_RESPONSES_UNSUPPORTED_SAMPLING_PARAMS
-                | OPENAI_GPT6_UNSUPPORTED_PARAMS
+                OPENAI_RESPONSES_UNSUPPORTED_SAMPLING_PARAMS | OPENAI_GPT6_UNSUPPORTED_PARAMS
             )
             for param in unsupported:
                 sanitized.pop(param, None)
@@ -309,9 +307,7 @@ def _load_openai_responses(*, grok: bool = False, **kwargs: Any) -> LLM:
             include = sanitized.get("include")
             if isinstance(include, (list, tuple)):
                 filtered_include = [
-                    value
-                    for value in include
-                    if value != OPENAI_GPT6_UNSUPPORTED_INCLUDE
+                    value for value in include if value != OPENAI_GPT6_UNSUPPORTED_INCLUDE
                 ]
                 sanitized["include"] = filtered_include or None
 
@@ -393,9 +389,7 @@ def _load_openai_responses(*, grok: bool = False, **kwargs: Any) -> LLM:
                 model_name=self.model,
             )
 
-        def _sanitize_structured_call_kwargs(
-            self, call_kwargs: dict[str, Any]
-        ) -> dict[str, Any]:
+        def _sanitize_structured_call_kwargs(self, call_kwargs: dict[str, Any]) -> dict[str, Any]:
             merged = dict(call_kwargs)
             if not grok and self.model in OPENAI_GPT6_MODELS:
                 configured: dict[str, Any] = {}
@@ -445,15 +439,11 @@ def _load_openai_responses(*, grok: bool = False, **kwargs: Any) -> LLM:
                 )
                 if response.output_parsed is not None:
                     return response.output_parsed
-                raise ValueError(
-                    "Failed to produce a structured response from the model."
-                )
+                raise ValueError("Failed to produce a structured response from the model.")
             return super().structured_predict(
                 output_cls,
                 prompt,
-                llm_kwargs=self._sanitize_structured_call_kwargs(
-                    dict(llm_kwargs or {})
-                ),
+                llm_kwargs=self._sanitize_structured_call_kwargs(dict(llm_kwargs or {})),
                 **prompt_args,
             )
 
@@ -478,15 +468,11 @@ def _load_openai_responses(*, grok: bool = False, **kwargs: Any) -> LLM:
                 )
                 if response.output_parsed is not None:
                     return response.output_parsed
-                raise ValueError(
-                    "Failed to produce a structured response from the model."
-                )
+                raise ValueError("Failed to produce a structured response from the model.")
             return await super().astructured_predict(
                 output_cls,
                 prompt,
-                llm_kwargs=self._sanitize_structured_call_kwargs(
-                    dict(llm_kwargs or {})
-                ),
+                llm_kwargs=self._sanitize_structured_call_kwargs(dict(llm_kwargs or {})),
                 **prompt_args,
             )
 
@@ -501,8 +487,7 @@ def _load_openai_responses(*, grok: bool = False, **kwargs: Any) -> LLM:
 
     filtered_kwargs = {k: v for k, v in kwargs.items() if v is not None}
     logger.debug(
-        "Initializing MobilerunOpenAIResponses with kwargs: "
-        f"{list(filtered_kwargs.keys())}"
+        f"Initializing MobilerunOpenAIResponses with kwargs: {list(filtered_kwargs.keys())}"
     )
     return MobilerunOpenAIResponses(**filtered_kwargs)
 
@@ -542,19 +527,13 @@ def _load_google_genai(**kwargs: Any) -> LLM:
             return super()._chat(messages, **self._sanitize_call_kwargs(dict(kwargs)))
 
         async def _achat(self, messages: Any, **kwargs: Any) -> Any:
-            return await super()._achat(
-                messages, **self._sanitize_call_kwargs(dict(kwargs))
-            )
+            return await super()._achat(messages, **self._sanitize_call_kwargs(dict(kwargs)))
 
         def _stream_chat(self, messages: Any, **kwargs: Any) -> Any:
-            return super()._stream_chat(
-                messages, **self._sanitize_call_kwargs(dict(kwargs))
-            )
+            return super()._stream_chat(messages, **self._sanitize_call_kwargs(dict(kwargs)))
 
         async def _astream_chat(self, messages: Any, **kwargs: Any) -> Any:
-            return await super()._astream_chat(
-                messages, **self._sanitize_call_kwargs(dict(kwargs))
-            )
+            return await super()._astream_chat(messages, **self._sanitize_call_kwargs(dict(kwargs)))
 
         def structured_predict_without_function_calling(
             self,
@@ -627,10 +606,7 @@ def _load_google_genai(**kwargs: Any) -> LLM:
             )
 
     filtered_kwargs = {k: v for k, v in kwargs.items() if v is not None}
-    logger.debug(
-        "Initializing MobilerunGoogleGenAI with kwargs: "
-        f"{list(filtered_kwargs.keys())}"
-    )
+    logger.debug(f"Initializing MobilerunGoogleGenAI with kwargs: {list(filtered_kwargs.keys())}")
     return MobilerunGoogleGenAI(**filtered_kwargs)
 
 
@@ -690,9 +666,7 @@ def _load_anthropic(*, dsml: bool = False, **kwargs: Any) -> LLM:
                     "type": "any" if tool_choice == "required" else tool_choice
                 }
             extra_body = dict(model_kwargs.get("extra_body") or {})
-            effective_model = extra_body.get(
-                "model", model_kwargs.get("model", self.model)
-            )
+            effective_model = extra_body.get("model", model_kwargs.get("model", self.model))
             if anthropic_model_omits_sampling_params(effective_model):
                 for param in ANTHROPIC_UNSUPPORTED_SAMPLING_PARAMS:
                     model_kwargs.pop(param, None)
@@ -706,11 +680,7 @@ def _load_anthropic(*, dsml: bool = False, **kwargs: Any) -> LLM:
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
                 )
                 for param in ANTHROPIC_UNSUPPORTED_SAMPLING_PARAMS:
-                    if (
-                        param in model_kwargs
-                        and param not in parameters
-                        and not accepts_kwargs
-                    ):
+                    if param in model_kwargs and param not in parameters and not accepts_kwargs:
                         extra_body.setdefault(param, model_kwargs.pop(param))
             if extra_body or "extra_body" in model_kwargs:
                 model_kwargs["extra_body"] = extra_body
@@ -723,8 +693,7 @@ def _load_anthropic(*, dsml: bool = False, **kwargs: Any) -> LLM:
             # arbitrary ids, so use a conservative fallback instead of
             # delegating to the validating superclass implementation.
             context_window = (
-                anthropic_model_context_window(self.model)
-                or ANTHROPIC_DEFAULT_CONTEXT_WINDOW
+                anthropic_model_context_window(self.model) or ANTHROPIC_DEFAULT_CONTEXT_WINDOW
             )
             return LLMMetadata(
                 context_window=context_window,
@@ -749,9 +718,7 @@ def _load_anthropic(*, dsml: bool = False, **kwargs: Any) -> LLM:
         kwargs["pydantic_program_mode"] = PydanticProgramMode.LLM
 
     filtered_kwargs = {k: v for k, v in kwargs.items() if v is not None}
-    logger.debug(
-        f"Initializing MobilerunAnthropic with kwargs: {list(filtered_kwargs.keys())}"
-    )
+    logger.debug(f"Initializing MobilerunAnthropic with kwargs: {list(filtered_kwargs.keys())}")
     return MobilerunAnthropic(**filtered_kwargs)
 
 
@@ -763,9 +730,7 @@ def _load_deepseek(**kwargs: Any) -> LLM:
         native_tool_api: ClassVar[str] = "chat_completions"
 
     filtered_kwargs = {k: v for k, v in kwargs.items() if v is not None}
-    logger.debug(
-        f"Initializing MobilerunDeepSeek with kwargs: {list(filtered_kwargs.keys())}"
-    )
+    logger.debug(f"Initializing MobilerunDeepSeek with kwargs: {list(filtered_kwargs.keys())}")
     return MobilerunDeepSeek(**filtered_kwargs)
 
 
@@ -785,6 +750,8 @@ def load_llm(provider_name: str, model: str | None = None, **kwargs: Any) -> LLM
 
     provider_name = normalize_provider_name(provider_name)
     tool_protocol = kwargs.pop("tool_protocol", None)
+    # Internal loader hint from LLMProfile; never forwarded to a constructor.
+    provider_family = kwargs.pop("provider_family", None)
 
     if model is not None:
         if provider_name == "OpenAIResponses":
@@ -819,9 +786,7 @@ def load_llm(provider_name: str, model: str | None = None, **kwargs: Any) -> LLM
         kwargs.pop("consumer_mode", None)
         kwargs.pop("project_id", None)
         kwargs.pop("credential_slot", None)
-        return GeminiOAuthCodeAssistLLM(
-            **{k: v for k, v in kwargs.items() if v is not None}
-        )
+        return GeminiOAuthCodeAssistLLM(**{k: v for k, v in kwargs.items() if v is not None})
     if provider_name == "xai_oauth":
         from mobilerun.agent.utils.oauth.grok_oauth_llm import GrokOAuth
 
@@ -838,8 +803,7 @@ def load_llm(provider_name: str, model: str | None = None, **kwargs: Any) -> LLM
             api_key = os.environ.get("MINIMAX_API_KEY")
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError(
-                "MiniMaxDSML requires an API key. Pass api_key explicitly or set "
-                "MINIMAX_API_KEY."
+                "MiniMaxDSML requires an API key. Pass api_key explicitly or set MINIMAX_API_KEY."
             )
         kwargs["api_key"] = api_key
         return _load_anthropic(dsml=True, **kwargs)
@@ -853,8 +817,7 @@ def load_llm(provider_name: str, model: str | None = None, **kwargs: Any) -> LLM
             api_key = os.environ.get("MINIMAX_API_KEY")
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError(
-                "MiniMax requires an API key. Pass api_key explicitly or set "
-                "MINIMAX_API_KEY."
+                "MiniMax requires an API key. Pass api_key explicitly or set MINIMAX_API_KEY."
             )
 
         provider_name = "OpenAILike"
@@ -884,10 +847,7 @@ def load_llm(provider_name: str, model: str | None = None, **kwargs: Any) -> LLM
         if not isinstance(api_key, str) or not api_key.strip():
             api_key = os.environ.get("XAI_API_KEY")
         if not isinstance(api_key, str) or not api_key.strip():
-            raise ValueError(
-                "XAI requires an API key. Pass api_key explicitly or set "
-                "XAI_API_KEY."
-            )
+            raise ValueError("XAI requires an API key. Pass api_key explicitly or set XAI_API_KEY.")
 
         kwargs["api_key"] = api_key
         # The lowercase runtime alias should be useful without a separately
@@ -930,12 +890,42 @@ def load_llm(provider_name: str, model: str | None = None, **kwargs: Any) -> LLM
     elif provider_name == "OpenAILike":
         from llama_index.llms.openai_like import OpenAILike
 
-        llm_class = OpenAILike
+        class _NativeToolsOpenAILike(OpenAILike):
+            # Same transport contract as MobilerunDeepSeek: Chat Completions
+            # style function definitions with tool_choice=auto.
+            supports_native_tool_calls: ClassVar[bool] = True
+            native_tool_api: ClassVar[str] = "chat_completions"
+
+        explicit_capabilities = {key: kwargs.pop(key) for key in CAPABILITY_KWARGS if key in kwargs}
         kwargs.setdefault("is_chat_model", True)
         if "base_url" in kwargs and "api_base" not in kwargs:
             kwargs["api_base"] = kwargs.pop("base_url")
         if is_minimax_base_url(kwargs.get("api_base")):
             kwargs = apply_minimax_defaults(kwargs)
+        # Provider-specific defaults above win; capabilities only fill gaps.
+        explicit_context = kwargs.get("context_window")
+        model_id = str(kwargs.get("model") or "")
+        capabilities = resolve_model_capabilities(
+            model_id,
+            provider_family=provider_family,
+            explicit={
+                **explicit_capabilities,
+                **({"context_window": explicit_context} if explicit_context else {}),
+            },
+            api_base=kwargs.get("api_base"),
+            gateway_token=kwargs.get("gateway_token"),
+        )
+        kwargs.setdefault("context_window", capabilities.context_window)
+        kwargs.setdefault("is_function_calling_model", capabilities.supports_native_tools)
+        llm_class = _NativeToolsOpenAILike if capabilities.supports_native_tools else OpenAILike
+        logger.info(
+            "Model capabilities for %s: context_window=%s images=%s native_tools=%s (source: %s)",
+            model_id,
+            capabilities.context_window,
+            capabilities.supports_images,
+            capabilities.supports_native_tools,
+            capabilities.source,
+        )
     elif provider_name == "GoogleGenAI":
         kwargs.setdefault("model", GEMINI_API_DEFAULT_MODEL)
         return _load_google_genai(**kwargs)
@@ -953,14 +943,11 @@ def load_llm(provider_name: str, model: str | None = None, **kwargs: Any) -> LLM
         llm_class = OpenRouter
     else:
         raise ValueError(
-            f"Unsupported provider '{provider_name}'. "
-            f"Supported: {sorted(SUPPORTED_PROVIDERS)}"
+            f"Unsupported provider '{provider_name}'. Supported: {sorted(SUPPORTED_PROVIDERS)}"
         )
 
     filtered_kwargs = {k: v for k, v in kwargs.items() if v is not None}
-    logger.debug(
-        f"Initializing {llm_class.__name__} with kwargs: {list(filtered_kwargs.keys())}"
-    )
+    logger.debug(f"Initializing {llm_class.__name__} with kwargs: {list(filtered_kwargs.keys())}")
     return llm_class(**filtered_kwargs)
 
 
@@ -1002,8 +989,7 @@ def load_llms_from_profiles(
 
         if profile_name not in profiles:
             raise KeyError(
-                f"Profile '{profile_name}' not found. "
-                f"Available profiles: {list(profiles.keys())}"
+                f"Profile '{profile_name}' not found. Available profiles: {list(profiles.keys())}"
             )
 
         profile = profiles[profile_name]
@@ -1020,9 +1006,7 @@ def load_llms_from_profiles(
 
         # Load the LLM
         llms[profile_name] = load_llm(provider_name=profile.provider, **kwargs)
-        logger.debug(
-            f"Successfully loaded {profile_name} LLM: {profile.provider}/{profile.model}"
-        )
+        logger.debug(f"Successfully loaded {profile_name} LLM: {profile.provider}/{profile.model}")
 
     return llms
 

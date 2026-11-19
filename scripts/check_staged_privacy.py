@@ -100,13 +100,28 @@ def staged_paths() -> list[str]:
 
 
 def staged_text(path: str) -> str | None:
+    """Return the ADDED lines of the staged change for *path*.
+
+    Whole-file scanning false-positives on pre-existing benign lines (e.g.
+    `api_key = kwargs.get("api_key")` inside tracked loader code), which
+    blocked legitimate updates of already-published files. The secret risk
+    lives in what a change ADDS, so the gate inspects added lines only; new
+    files are fully covered because every line is an addition.
+    """
     try:
-        raw = subprocess.check_output(["git", "show", f":{path}"], stderr=subprocess.DEVNULL)
+        raw = subprocess.check_output(
+            ["git", "diff", "--cached", "-U0", "--", path],
+            stderr=subprocess.DEVNULL,
+        )
     except subprocess.CalledProcessError:
         return None
     if b"\x00" in raw:
         return None
-    return raw.decode("utf-8", errors="replace")
+    added = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            added.append(line[1:])
+    return "\n".join(added) if added else None
 
 
 def main() -> int:
