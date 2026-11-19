@@ -44,7 +44,11 @@ def _column(events: list[dict[str, Any]], event_name: str, phase: str | None = N
         matches = [event for event in matches if event.get("phase") == phase]
     if not matches:
         return "—"
-    return "通过" if all(event.get("verified", event.get("selected", False)) for event in matches) else "失败"
+    return (
+        "通过"
+        if all(event.get("verified", event.get("selected", False)) for event in matches)
+        else "失败"
+    )
 
 
 def _connectivity(events: list[dict[str, Any]]) -> tuple[str, bool]:
@@ -81,13 +85,17 @@ def _funds(events: list[dict[str, Any]]) -> tuple[str, list[str]]:
         target = _money_text(event.get("target_value"))
         difference = _money_text(event.get("difference"))
         label = event.get("label") or "资金核算"
-        label = {"pre_order_funds_check": "下单前资金核对",
-                 "post_cancel_funds_check": "撤单后资金核对"}.get(label, label)
+        label = {
+            "pre_order_funds_check": "下单前资金核对",
+            "post_cancel_funds_check": "撤单后资金核对",
+        }.get(label, label)
         notes.append(f"{label}: 可用+总市值={calculated}, 总资产={target}, 差值={difference}")
     return ("通过" if all(event.get("verified") for event in checks) else "警告"), notes
 
 
-def _status_evidence(events: list[dict[str, Any]], event_name: str, phase: str | None = None) -> str:
+def _status_evidence(
+    events: list[dict[str, Any]], event_name: str, phase: str | None = None
+) -> str:
     matches = [event for event in events if event.get("event") == event_name]
     if phase is not None:
         matches = [event for event in matches if event.get("phase") == phase]
@@ -100,7 +108,9 @@ def _status_evidence(events: list[dict[str, Any]], event_name: str, phase: str |
     return ""
 
 
-def _evidence_screenshots(run_dir: Path, events: list[dict[str, Any]]) -> dict[str, list[dict[str, str]]]:
+def _evidence_screenshots(
+    run_dir: Path, events: list[dict[str, Any]]
+) -> dict[str, list[dict[str, str]]]:
     actions: dict[int, dict[str, Any]] = {}
     for event in events:
         if event.get("event") != "step" or not isinstance(event.get("action"), dict):
@@ -108,7 +118,12 @@ def _evidence_screenshots(run_dir: Path, events: list[dict[str, Any]]) -> dict[s
         index = event.get("index")
         if isinstance(index, int):
             actions[index] = event["action"]
-    evidence: dict[str, list[dict[str, str]]] = {"funds": [], "order": [], "cancel": [], "interruption": []}
+    evidence: dict[str, list[dict[str, str]]] = {
+        "funds": [],
+        "order": [],
+        "cancel": [],
+        "interruption": [],
+    }
     labels = {
         "funds_pre": ("资金查询（下单前）", "funds"),
         "funds_post": ("资金查询（撤单后）", "funds"),
@@ -163,14 +178,20 @@ def _abnormal_notes(
     if connectivity != "通过":
         notes.append(f"站点连通性：{connectivity}{_status_evidence(events, 'broker_session')}")
     if route in {"失败", "—"}:
-        notes.append(f"登录到 KSGT：{route}{_status_evidence(events, 'order_status_verification', 'route')}")
+        notes.append(
+            f"登录到 KSGT：{route}{_status_evidence(events, 'order_status_verification', 'route')}"
+        )
     if funds == "警告":
         _, fund_notes = _funds(events)
         notes.extend(fund_notes)
     if order != "通过":
-        notes.append(f"下单状态：{order}{_status_evidence(events, 'order_status_verification', 'pending')}")
+        notes.append(
+            f"下单状态：{order}{_status_evidence(events, 'order_status_verification', 'pending')}"
+        )
     if cancel != "通过":
-        notes.append(f"撤单状态：{cancel}{_status_evidence(events, 'order_status_verification', 'cancelled')}")
+        notes.append(
+            f"撤单状态：{cancel}{_status_evidence(events, 'order_status_verification', 'cancelled')}"
+        )
     price_checks = [event for event in events if event.get("event") == "node_text_verification"]
     for event in price_checks:
         if not event.get("verified"):
@@ -211,7 +232,12 @@ def _side_effect_unknown(events: list[dict[str, Any]], result_status: str | None
 
 
 def _route(events: list[dict[str, Any]]) -> str:
-    route_events = [event for event in events if event.get("event") == "order_status_verification" and event.get("phase") in {"route", "pending"}]
+    route_events = [
+        event
+        for event in events
+        if event.get("event") == "order_status_verification"
+        and event.get("phase") in {"route", "pending"}
+    ]
     if not route_events:
         return "—"
     observed = " ".join(" ".join(event.get("observed_statuses") or []) for event in route_events)
@@ -230,7 +256,11 @@ def build_audit_row(run_dir: str | Path) -> dict[str, Any]:
     result = _read_json(run_dir / "result.json", {})
     events = _events(run_dir)
     parameters = manifest.get("parameters") or {}
-    broker_name = parameters.get("broker_name") or parameters.get("broker_id") or manifest.get("workflow_id", "—")
+    broker_name = (
+        parameters.get("broker_name")
+        or parameters.get("broker_id")
+        or manifest.get("workflow_id", "—")
+    )
     funds, _ = _funds(events)
     connectivity, session_recovered = _connectivity(events)
     order = _column(events, "order_status_verification", "pending")
@@ -274,7 +304,9 @@ def build_audit_row(run_dir: str | Path) -> dict[str, Any]:
     }
 
 
-def collect_audit_rows(workflows_root: str | Path, refs: Iterable[tuple[str, str | None]]) -> list[dict[str, Any]]:
+def collect_audit_rows(
+    workflows_root: str | Path, refs: Iterable[tuple[str, str | None]]
+) -> list[dict[str, Any]]:
     root = Path(workflows_root)
     rows = []
     for workflow_id, run_id in refs:
@@ -282,7 +314,11 @@ def collect_audit_rows(workflows_root: str | Path, refs: Iterable[tuple[str, str
         if run_id:
             candidates = [runs_dir / run_id]
         else:
-            candidates = sorted(path for path in runs_dir.iterdir() if path.is_dir()) if runs_dir.exists() else []
+            candidates = (
+                sorted(path for path in runs_dir.iterdir() if path.is_dir())
+                if runs_dir.exists()
+                else []
+            )
             candidates = candidates[-1:]
         for run_dir in candidates:
             if run_dir.is_dir():
@@ -290,9 +326,29 @@ def collect_audit_rows(workflows_root: str | Path, refs: Iterable[tuple[str, str
     return rows
 
 
+def _latest_finished_at(rows: list[dict[str, Any]]) -> float | None:
+    stamps = []
+    for row in rows:
+        run_dir = row.get("run_dir")
+        if not run_dir:
+            continue
+        try:
+            manifest = json.loads((Path(run_dir) / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        finished = manifest.get("finished_at")
+        if isinstance(finished, (int, float)):
+            stamps.append(float(finished))
+    return max(stamps) if stamps else None
+
+
 def generate_audit_report(rows: list[dict[str, Any]], output: str | Path) -> Path:
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
+    completed_at = _latest_finished_at(rows)
+    from mobilerun.workflow.audit_image import _completion_text
+
+    completed_line = f"巡检完成 {_completion_text(completed_at)}"
     passed = sum(row["conclusion"] == "PASS" for row in rows)
     failed = sum(row["conclusion"] == "失败" for row in rows)
     warnings = sum(row["conclusion"] == "警告" for row in rows)
@@ -301,10 +357,29 @@ def generate_audit_report(rows: list[dict[str, Any]], output: str | Path) -> Pat
     notes = []
     evidence_cards = []
     for row in rows:
-        table_rows.append("<tr>" + "".join(f"<td class='status-{html.escape(str(row[key])).lower()}'>{html.escape(str(row[key]))}</td>" for key in ("broker", "connectivity", "ksgt", "funds", "order", "cancel", "conclusion")) + "</tr>")
+        table_rows.append(
+            "<tr>"
+            + "".join(
+                f"<td class='status-{html.escape(str(row[key])).lower()}'>{html.escape(str(row[key]))}</td>"
+                for key in (
+                    "broker",
+                    "connectivity",
+                    "ksgt",
+                    "funds",
+                    "order",
+                    "cancel",
+                    "conclusion",
+                )
+            )
+            + "</tr>"
+        )
         notes.extend(f"{row['broker']}：{note}" for note in row.get("notes", []))
         sections = []
-        for category, title in (("funds", "资金查询"), ("order", "下单证据"), ("cancel", "撤单证据")):
+        for category, title in (
+            ("funds", "资金查询"),
+            ("order", "下单证据"),
+            ("cancel", "撤单证据"),
+        ):
             images = []
             for item in (row.get("evidence") or {}).get(category, []):
                 data_uri = _screenshot_data_uri(Path(row["run_dir"]), item["path"])
@@ -312,7 +387,9 @@ def generate_audit_report(rows: list[dict[str, Any]], output: str | Path) -> Pat
                     images.append(
                         f"<figure><img src='{data_uri}' alt='{html.escape(item['label'])}'><figcaption>{html.escape(item['label'])}</figcaption></figure>"
                     )
-            sections.append(f"<section><h4>{title}</h4><div class='shots'>{''.join(images) or '<span class=muted>无截图</span>'}</div></section>")
+            sections.append(
+                f"<section><h4>{title}</h4><div class='shots'>{''.join(images) or '<span class=muted>无截图</span>'}</div></section>"
+            )
         interruption_images = []
         for item in (row.get("evidence") or {}).get("interruption", []):
             data_uri = _screenshot_data_uri(Path(row["run_dir"]), item["path"])
@@ -321,7 +398,9 @@ def generate_audit_report(rows: list[dict[str, Any]], output: str | Path) -> Pat
                     f"<figure><img src='{data_uri}' alt='中断时截图'><figcaption>中断时截图</figcaption></figure>"
                 )
         if interruption_images:
-            sections.append(f"<section><h4>中断时截图</h4><div class='shots'>{''.join(interruption_images)}</div></section>")
+            sections.append(
+                f"<section><h4>中断时截图</h4><div class='shots'>{''.join(interruption_images)}</div></section>"
+            )
         evidence_cards.append(
             f"<article class='broker-card'><h3>{html.escape(str(row['broker']))}</h3><div class='evidence-grid'>{''.join(sections)}</div></article>"
         )
@@ -331,19 +410,27 @@ def generate_audit_report(rows: list[dict[str, Any]], output: str | Path) -> Pat
 <title>券商巡检汇总</title><style>
 body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:32px;color:#222}}h1{{font-size:24px;border-bottom:1px solid #777;padding-bottom:8px}}.summary{{font-size:18px;margin:12px 0 20px}}table{{border-collapse:collapse;width:100%;font-size:16px}}th,td{{border-bottom:1px solid #ddd;padding:9px 12px;text-align:left}}th{{font-weight:500}}td{{color:#333}}.status-pass,.status-通过,.status-是{{color:#16803a}}.status-警告{{color:#b36b00}}.status-失败{{color:#c62828}}.status-未知{{color:#8a4b08}}.status-—{{color:#777}}ul{{padding-left:24px}}.broker-card{{margin-top:28px;border:1px solid #ddd;border-radius:8px;padding:16px}}.evidence-grid{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}}.shots{{display:flex;gap:12px;flex-wrap:wrap}}figure{{margin:0;max-width:260px}}figure img{{width:100%;max-height:420px;object-fit:contain;border:1px solid #ddd;border-radius:6px;background:#f6f6f6}}figcaption{{font-size:13px;margin-top:4px;color:#555}}.muted{{color:#777}}
 </style></head><body><h1>券商巡检汇总</h1>
-<div class='summary'>通过 {passed} / 警告 {warnings} / 失败 {failed} / 未知 {unknown}（共 {len(rows)} 家券商）</div>
+<div class='summary'>通过 {passed} / 警告 {warnings} / 失败 {failed} / 未知 {unknown}（共 {len(rows)} 家券商） · {completed_line}</div>
 <table><thead><tr><th>券商</th><th>站点连通性</th><th>登录到 KSGT</th><th>资金查询</th><th>下单</th><th>撤单</th><th>结论</th></tr></thead>
-<tbody>{''.join(table_rows) or '<tr><td colspan="7">没有运行记录</td></tr>'}</tbody></table>
-<h2>关键截图证据</h2>{''.join(evidence_cards) or '<p class="muted">没有截图证据</p>'}
+<tbody>{"".join(table_rows) or '<tr><td colspan="7">没有运行记录</td></tr>'}</tbody></table>
+<h2>关键截图证据</h2>{"".join(evidence_cards) or '<p class="muted">没有截图证据</p>'}
 <h3>备注</h3><ul>{note_html}</ul></body></html>"""
     output.write_text(content, encoding="utf-8")
-    summary = {"passed": passed, "warnings": warnings, "failed": failed,
-               "unknown": unknown, "total": len(rows), "rows": rows}
-    output.with_suffix(".json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    summary = {
+        "passed": passed,
+        "warnings": warnings,
+        "failed": failed,
+        "unknown": unknown,
+        "total": len(rows),
+        "rows": rows,
+    }
+    output.with_suffix(".json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     image_path = output.with_suffix(".png")
     image_path.unlink(missing_ok=True)
     try:
-        generate_audit_image(rows, image_path, summary=summary)
+        generate_audit_image(rows, image_path, summary=summary, completed_at=completed_at)
     except OSError as exc:
         # An optional font/image failure must not discard audit evidence or
         # change the outcome of an inspection that already submitted an order.

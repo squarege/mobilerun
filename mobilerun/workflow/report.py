@@ -1,13 +1,31 @@
-"""Generate a self-contained, reviewable HTML report for a workflow run."""
+"""Generate a reviewable, keyboard-driven paged HTML report for a workflow run."""
 
 from __future__ import annotations
 
 import html
 import json
 import os
-import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+_UTC8 = timezone(timedelta(hours=8))
+
+_KIND_LABELS = {
+    "action": "动作",
+    "observation": "观测",
+    "verify": "校验",
+    "result": "结果",
+    "divergence": "分岔",
+    "recovery-decision": "恢复决策",
+    "recovery-action": "恢复动作",
+    "recovery-verify": "恢复验证",
+    "recovery-status": "恢复结果",
+    "recovery-note": "恢复",
+    "lesson": "经验",
+    "interruption": "中断",
+}
+_RECOVERY_KINDS = {kind for kind in _KIND_LABELS if kind.startswith("recovery")} | {"lesson"}
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -42,9 +60,9 @@ def _relative_asset(run_dir: Path, output_path: Path, value: str | None) -> str 
     return os.path.relpath(candidate, output_path.parent)
 
 
-def _event_details(event: dict[str, Any]) -> str:
-    safe = {key: value for key, value in event.items() if key not in {"timestamp"}}
-    return html.escape(json.dumps(safe, ensure_ascii=False, indent=2))
+def _utc8(timestamp: float | None) -> str:
+    moment = datetime.fromtimestamp(timestamp or 0, tz=_UTC8)
+    return f"{moment.year}年{moment.month:02d}月{moment.day:02d}日 {moment:%H:%M:%S}（UTC+8）"
 
 
 def _decision_reason(event: dict[str, Any]) -> str:
@@ -53,6 +71,8 @@ def _decision_reason(event: dict[str, Any]) -> str:
         return str(reason)
     if event.get("event") == "recovery_llm":
         content = str(event.get("content") or "")
+        import re
+
         match = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL)
         try:
             payload = json.loads(match.group(1) if match else content)
@@ -64,99 +84,401 @@ def _decision_reason(event: dict[str, Any]) -> str:
     return ""
 
 
-def _evidence_image(run_dir: Path, output: Path, value: str | None, caption: str) -> str:
-    image = _relative_asset(run_dir, output, value)
-    if not image:
-        return ""
-    escaped = html.escape(image, quote=True)
-    return (f'<figure><a href="{escaped}" target="_blank">'
-            f'<img class="thumb" src="{escaped}" alt="{caption}" loading="lazy"></a>'
-            f'<figcaption>{caption}</figcaption></figure>')
+def _action_summary(event: dict[str, Any]) -> str:
+    action = event.get("action")
+    if isinstance(action, dict):
+        action_type = action.get("action_type", action.get("type", ""))
+        target = action.get("selector")
+        if isinstance(target, dict):
+            target = target.get("text") or target.get("resource_id")
+        detail = target or action.get("x")
+        if detail is not None and detail != "":
+            return f"{action_type} {detail}"
+        return str(action_type)
+    return str(event.get("action_type") or "")
+
+
+def _esc(value: Any) -> str:
+    """Escape for safe embedding; pages render client-side without re-escaping."""
+    return html.escape(str(value))
+
+
+def _step_page(
+    event: dict[str, Any], kind: str, title: str, status: str | None = None
+) -> dict[str, Any]:
+    index = event.get("index", event.get("step_index"))
+    page = {
+        "kind": kind,
+        "step": (int(index) + 1) if index is not None else None,
+        "title": _esc(title),
+        "status": _esc(status or event.get("status")) if (status or event.get("status")) else None,
+        "images": [],
+        "details": [],
+        "raw": _esc(json.dumps(event, ensure_ascii=False)),
+    }
+    return page
+
+
+def _detail(page: dict[str, Any], label: str, value: Any) -> None:
+    if value is None or value == "":
+        return
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, ensure_ascii=False)
+    page["details"].append([_esc(label), _esc(value)])
+
+
+def _image(page: dict[str, Any], src: str | None, caption: str) -> None:
+    if src:
+        page["images"].append({"src": html.escape(src, quote=True), "caption": _esc(caption)})
+
+
+def _build_pages(
+    events: list[dict[str, Any]], run_dir: Path, output_path: Path
+) -> list[dict[str, Any]]:
+    pages: list[dict[str, Any]] = []
+    started_actions: dict[int, dict[str, Any]] = {}
+    pending_recovery: dict[str, dict[str, Any]] = {}
+    for event in events:
+        name = event.get("event")
+        asset = lambda value: _relative_asset(run_dir, output_path, value)  # noqa: E731
+        if name == "step":
+            index = event.get("index")
+            status = event.get("status")
+            if status == "PENDING":
+                continue
+            if status == "STARTED":
+                page = _step_page(event, "action", _action_summary(event))
+                action = event.get("action") or {}
+                for key, label in (
+                    ("intent", "意图"),
+                    ("notes", "备注"),
+                    ("recovery_notes", "恢复提示"),
+                ):
+                    if action.get(key):
+                        _detail(page, label, action[key])
+                _detail(page, "动作", {k: v for k, v in action.items() if k != "pre_state"} or None)
+                if index is not None:
+                    started_actions[int(index)] = page
+                pages.append(page)
+            else:
+                page = started_actions.get(index) if index is not None else None
+                if page is not None:
+                    page["status"] = _esc(status)
+                    page["kind"] = "result"
+                    page["title"] = _action_summary(event)
+                    continue
+                page = _step_page(event, "result", _action_summary(event), status)
+                pages.append(page)
+        elif name == "observation":
+            page = _step_page(
+                event, "observation", f"{'前置' if event.get('phase') == 'pre' else '后置'}观测"
+            )
+            _image(page, asset(event.get("screenshot_path")), "屏幕")
+            _detail(page, "匹配分", event.get("match_score"))
+            _detail(page, "匹配说明", event.get("match_reason"))
+            pages.append(page)
+        elif name in {
+            "money_verification",
+            "order_status_verification",
+            "node_text_verification",
+            "cancel_target",
+            "broker_session",
+        }:
+            page = _step_page(event, "verify", event.get("label") or name)
+            verified = event.get("verified")
+            page["status"] = (
+                ("VERIFIED" if verified else "FAILED")
+                if verified is not None
+                else event.get("selected")
+            )
+            for key, label in (
+                ("observed_statuses", "观察状态"),
+                ("observed_candidates", "候选行"),
+                ("target_text", "目标文本"),
+                ("calculated_sum", "计算值"),
+                ("target_value", "目标值"),
+                ("difference", "差值"),
+                ("tolerance", "容差"),
+                ("broker_name", "券商"),
+                ("selected", "选中"),
+                ("login_required", "需要登录"),
+                ("reason", "说明"),
+                ("observed_package", "观察包名"),
+                ("observed_node_count", "节点数"),
+            ):
+                _detail(page, label, event.get(key))
+            pages.append(page)
+        elif name == "divergence":
+            page = _step_page(event, "divergence", "状态分岔", "FAILED")
+            _image(page, asset(event.get("screenshot_path")), "分岔时屏幕")
+            _detail(page, "原因", event.get("reason"))
+            _detail(page, "匹配分", event.get("score"))
+            pages.append(page)
+        elif name == "recovery_llm":
+            page = _step_page(event, "recovery-decision", f"恢复决策 #{event.get('call')}")
+            _detail(page, "决策说明", _decision_reason(event))
+            _detail(page, "模型原始输出", event.get("content"))
+            pages.append(page)
+        elif name in {"recovery_action_started", "recovery_action"}:
+            key = f"{event.get('recovery_id')}#{event.get('action_number')}"
+            page = pending_recovery.get(key)
+            if page is None:
+                page = _step_page(
+                    event, "recovery-action", f"恢复动作 #{event.get('action_number')}"
+                )
+                _detail(page, "决策说明", event.get("reason"))
+                _detail(page, "动作", event.get("action"))
+                pending_recovery[key] = page
+                pages.append(page)
+            if name == "recovery_action_started":
+                _image(page, asset(event.get("before_screenshot_path")), "Before action")
+            else:
+                _image(page, asset(event.get("before_screenshot_path")), "Before action")
+                _image(page, asset(event.get("screenshot_path")), "After action")
+                page["status"] = "VERIFIED" if event.get("success") else "FAILED"
+                _detail(page, "结果", "成功" if event.get("success") else "失败")
+                if event.get("error"):
+                    _detail(page, "错误", event.get("error"))
+                if event.get("outcome"):
+                    _detail(page, "结果说明", event.get("outcome"))
+        elif name == "recovery_verified":
+            page = _step_page(event, "recovery-verify", "恢复交回验证")
+            page["status"] = "VERIFIED" if event.get("verified") else "FAILED"
+            _image(page, asset(event.get("screenshot_path")), "交回时屏幕")
+            _detail(page, "验证结果", "通过" if event.get("verified") else "未通过")
+            _detail(page, "完成申报", event.get("completed_step"))
+            _detail(page, "原因", event.get("reason"))
+            pages.append(page)
+        elif name in {"recovery", "recovery_timeout"}:
+            page = _step_page(event, "recovery-status", "恢复结果", event.get("status"))
+            _detail(page, "结果", event.get("status"))
+            _detail(page, "说明", event.get("reason"))
+            _detail(page, "模型调用", event.get("llm_calls"))
+            _detail(page, "设备动作", event.get("agent_actions"))
+            pages.append(page)
+        elif name in {
+            "recovery_state",
+            "recovery_observation_failed",
+            "recovery_action_rejected",
+            "input_target_observation",
+            "recovery_lesson_saved",
+            "recovery_lesson_error",
+        }:
+            page = _step_page(
+                event,
+                "recovery-note",
+                {
+                    "recovery_state": "恢复观测",
+                    "recovery_observation_failed": "观测失败",
+                    "recovery_action_rejected": "动作被拒",
+                    "input_target_observation": "输入目标观测",
+                    "recovery_lesson_saved": "保存经验",
+                    "recovery_lesson_error": "经验保存失败",
+                }.get(name, name),
+            )
+            _detail(page, "说明", event.get("reason"))
+            _detail(page, "目标", event.get("target"))
+            _detail(page, "内容", event.get("lesson"))
+            pages.append(page)
+        elif name == "interruption":
+            page = _step_page(event, "interruption", "运行中断", event.get("status"))
+            _image(page, asset(event.get("screenshot_path")), "中断时屏幕")
+            _detail(page, "原因", event.get("reason"))
+            pages.append(page)
+    return pages
 
 
 def generate_report(run_dir: str | Path, output: str | Path) -> Path:
-    """Write an HTML report and return its path."""
+    """Write the paged HTML report and return its path."""
     run_dir = Path(run_dir)
     output_path = Path(output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     manifest = _read_json(run_dir / "manifest.json", {})
     result = _read_json(run_dir / "result.json", {})
     events = _read_journal(run_dir / "journal.jsonl")
+    pages = _build_pages(events, run_dir, output_path)
+
+    finished_at = manifest.get("finished_at")
+    if not finished_at and events:
+        finished_at = events[-1].get("timestamp")
     proposal_link = None
     if (run_dir / "repair_proposal.json").exists():
         proposal_link = os.path.relpath(run_dir / "repair_proposal.json", output_path.parent)
-
-    rows = []
-    for event in events:
-        image_html = '<div class="evidence">' + _evidence_image(
-            run_dir, output_path, event.get("before_screenshot_path"), "Before action"
-        ) + _evidence_image(run_dir, output_path, event.get("screenshot_path"),
-                            "After action" if event.get("event") == "recovery_action" else "Screen") + '</div>'
-        step = event.get("step")
-        if step is None:
-            index = event.get("step_index", event.get("failed_step_index", event.get("index")))
-            step = int(index) + 1 if index is not None else ""
-        label = event.get("status") or event.get("phase") or event.get("event", "")
-        if event.get("event") == "recovery_action":
-            label = "OK" if event.get("success") else "FAILED"
-        if event.get("event") == "recovery_verified":
-            label = "VERIFIED" if event.get("verified") else "FAILED"
-        action = event.get("action_type", "")
-        if isinstance(event.get("action"), dict):
-            action = json.dumps(event["action"], ensure_ascii=False)
-        reason = _decision_reason(event)
-        kind = "recovery" if str(event.get("event", "")).startswith("recovery") else "workflow"
-        rows.append(
-            f'<tr data-kind="{kind}">'
-            f"<td>{html.escape(str(step))}</td>"
-            f"<td><span class=\"badge badge-{html.escape(str(label).lower())}\">{html.escape(str(label))}</span></td>"
-            f"<td>{html.escape(str(event.get('event', '')))}</td>"
-            f"<td>{html.escape(str(action))}</td>"
-            f"<td>{html.escape(str(reason))}</td>"
-            f"<td>{image_html}<details><summary>details</summary><pre>{_event_details(event)}</pre></details></td>"
-            "</tr>"
-        )
-
-    title = f"Mobilerun run {manifest.get('run_id', run_dir.name)}"
     status = result.get("status") or manifest.get("status") or "UNKNOWN"
+    pages_json = json.dumps(
+        [
+            {
+                "kind": page["kind"],
+                "kindLabel": _KIND_LABELS.get(page["kind"], page["kind"]),
+                "step": page.get("step"),
+                "title": page["title"],
+                "status": page.get("status"),
+                "images": page["images"],
+                "details": page["details"],
+                "raw": json.dumps(page.get("raw", {}), ensure_ascii=False),
+            }
+            for page in pages
+        ],
+        ensure_ascii=False,
+    )
+    proposal_html = (
+        f"<a href='{html.escape(proposal_link, quote=True)}'>查看 repair_proposal</a>"
+        if proposal_link
+        else "—"
+    )
     html_text = f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{html.escape(title)}</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mobilerun 运行 {html.escape(str(manifest.get("run_id", run_dir.name)))}</title>
 <style>
-:root {{ color-scheme: dark; font-family: ui-sans-serif, system-ui, sans-serif; background:#111827; color:#e5e7eb; }}
-body {{ margin:0; padding:28px; }} .wrap {{ max-width:1400px; margin:auto; }}
-h1 {{ margin:0 0 8px; }} .muted {{ color:#9ca3af; }}
-.summary {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin:22px 0; }}
-.card {{ background:#1f2937; border:1px solid #374151; border-radius:10px; padding:14px; }}
-.value {{ font-size:1.15rem; font-weight:700; margin-top:5px; overflow-wrap:anywhere; }}
-table {{ width:100%; border-collapse:collapse; background:#1f2937; border-radius:10px; overflow:hidden; }}
-th,td {{ text-align:left; padding:10px; border-bottom:1px solid #374151; vertical-align:top; }} th {{ color:#9ca3af; font-weight:600; }}
-.badge {{ display:inline-block; border-radius:999px; padding:3px 8px; font-size:.8rem; background:#374151; }}
-.badge-verified,.badge-macro_success {{ background:#065f46; }} .badge-failed,.badge-unknown_outcome,.badge-blocked {{ background:#991b1b; }}
-.badge-started,.badge-pending,.badge-observation {{ background:#1d4ed8; }} .badge-recovery {{ background:#92400e; }}
-pre {{ max-width:600px; max-height:300px; overflow:auto; white-space:pre-wrap; color:#cbd5e1; }}
-.thumb {{ width:120px; max-height:180px; object-fit:contain; border:1px solid #4b5563; border-radius:6px; display:block; margin-bottom:6px; }}
-details summary {{ cursor:pointer; color:#93c5fd; }}
-.evidence {{ display:flex; gap:10px; flex-wrap:wrap; }} figure {{ margin:0; }} figcaption {{ font-size:.8rem; color:#9ca3af; }}
-td {{ overflow-wrap:anywhere; max-width:600px; }}
-body.recovery-only tr[data-kind="workflow"] {{ display:none; }}
-.filter {{ display:block; margin-bottom:12px; cursor:pointer; }}
-</style></head><body><main class="wrap">
-<h1>{html.escape(title)}</h1><div class="muted">Generated from manifest, result, journal, state snapshots, and screenshots.</div>
-<section class="summary">
-<div class="card">Status<div class="value">{html.escape(str(status))}</div></div>
-<div class="card">Workflow<div class="value">{html.escape(str(manifest.get('workflow_id', '')))} v{html.escape(str(manifest.get('workflow_version', '')))}</div></div>
-<div class="card">Device<div class="value">{html.escape(str(manifest.get('device') or 'auto'))}</div></div>
-<div class="card">Steps<div class="value">{html.escape(str(result.get('steps_completed', 0)))} / {html.escape(str(result.get('total_steps', 0)))}</div></div>
-<div class="card">Recoveries<div class="value">{html.escape(str(result.get('recovery_attempts', 0)))}</div></div>
-<div class="card">Failure<div class="value">{html.escape(str(result.get('failure_reason') or '—'))}</div></div>
-<div class="card">Repair proposal<div class="value">{f'<a href="{html.escape(proposal_link)}">review JSON</a>' if proposal_link else '—'}</div></div>
-</section>
-<h2>Execution timeline</h2>
-<label class="filter"><input type="checkbox" onchange="document.body.classList.toggle('recovery-only',this.checked)"> Show recovery events only</label>
-<table><thead><tr><th>Step</th><th>Status</th><th>Event</th><th>Action</th><th>Reason</th><th>Evidence</th></tr></thead>
-<tbody>{''.join(rows) or '<tr><td colspan="6">No journal events found.</td></tr>'}</tbody></table>
-</main></body></html>
+:root {{ color-scheme: dark; font-family: ui-sans-serif, system-ui, sans-serif; background:#0b1220; color:#e5e7eb; }}
+body {{ margin:0; }}
+header {{ padding:14px 22px; border-bottom:1px solid #1f2a3d; display:flex; gap:14px; align-items:baseline; flex-wrap:wrap; }}
+header h1 {{ font-size:17px; margin:0; }}
+header .meta {{ color:#94a3b8; font-size:13px; }}
+.badge {{ border-radius:999px; padding:2px 10px; font-size:12px; background:#1f2a3d; }}
+.status-verified,.status-macro_success,.status-recovered_and_resumed {{ background:#065f46; }}
+.status-failed,.status-unknown_outcome,.status-blocked {{ background:#991b1b; }}
+.status-started {{ background:#1d4ed8; }}
+main {{ display:flex; height:calc(100vh - 58px); }}
+#stage-wrap {{ flex:1; display:flex; flex-direction:column; min-width:0; }}
+#stage {{ flex:1; overflow:auto; padding:18px 26px; }}
+.page-head {{ display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }}
+.page-head .step {{ color:#7dd3fc; font-size:13px; }}
+.page-head .kind {{ color:#94a3b8; font-size:12px; border:1px solid #334155; border-radius:6px; padding:2px 8px; }}
+.page-head h2 {{ font-size:19px; margin:0; flex:1; min-width:200px; }}
+.shots {{ display:flex; gap:18px; flex-wrap:wrap; justify-content:center; }}
+.shots.single figure {{ max-width:min(92vw, 560px); }}
+.shots figure {{ margin:0; max-width:min(46vw, 640px); }}
+.shots img {{ width:100%; max-height:72vh; object-fit:contain; border:1px solid #334155; border-radius:10px; background:#0f172a; }}
+.shots figcaption {{ text-align:center; color:#94a3b8; font-size:12px; margin-top:4px; }}
+.details {{ margin-top:14px; display:grid; grid-template-columns:max-content 1fr; gap:4px 14px; font-size:13px; }}
+.details .label {{ color:#94a3b8; }}
+.details .value {{ white-space:pre-wrap; overflow-wrap:anywhere; }}
+.raw {{ margin-top:14px; color:#64748b; font-size:12px; }}
+.raw pre {{ white-space:pre-wrap; overflow-wrap:anywhere; max-height:220px; overflow:auto; }}
+nav#pager {{ border-top:1px solid #1f2a3d; padding:10px 22px; display:flex; gap:14px; align-items:center; }}
+nav#pager button {{ background:#1f2a3d; color:#e5e7eb; border:none; border-radius:8px; padding:8px 18px; font-size:15px; cursor:pointer; }}
+nav#pager button:disabled {{ opacity:.35; cursor:default; }}
+#counter {{ color:#94a3b8; font-size:13px; }}
+#hint {{ margin-left:auto; color:#64748b; font-size:12px; }}
+aside#index {{ width:300px; border-left:1px solid #1f2a3d; overflow:auto; padding:12px; display:none; }}
+aside#index.open {{ display:block; }}
+#index .item {{ display:flex; gap:8px; padding:6px 8px; border-radius:6px; cursor:pointer; font-size:12.5px; color:#cbd5e1; }}
+#index .item:hover {{ background:#1f2a3d; }}
+#index .item.active {{ background:#1d4ed8; color:white; }}
+#index .item .n {{ color:#64748b; min-width:30px; }}
+#index .filters {{ display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap; align-items:center; font-size:12px; color:#94a3b8; }}
+#index input[type=text] {{ background:#0f172a; color:#e5e7eb; border:1px solid #334155; border-radius:6px; padding:4px 8px; width:130px; }}
+.muted {{ color:#64748b; font-size:13px; }}
+a {{ color:#7dd3fc; }}
+@media (max-width:900px) {{ aside#index {{ position:absolute; right:0; top:58px; bottom:0; background:#0b1220; z-index:5; }} }}
+</style></head><body>
+<header>
+  <h1>Mobilerun 运行 {html.escape(str(manifest.get("run_id", run_dir.name)))}</h1>
+  <span class="meta">{html.escape(str(manifest.get("workflow_id", "")))} v{html.escape(str(manifest.get("workflow_version", "")))}
+   · 设备 {html.escape(str(manifest.get("device") or "auto"))}</span>
+  <span class="badge status-{html.escape(str(status).lower())}">{html.escape(str(status))}</span>
+  <span class="meta">步骤 {html.escape(str(result.get("steps_completed", 0)))}/{html.escape(str(result.get("total_steps", 0)))}
+   · 恢复 {html.escape(str(result.get("recovery_attempts", 0)))} 次 · 模型调用 {html.escape(str(result.get("llm_calls", 0)))}</span>
+  <span class="meta">巡检完成 {_utc8(finished_at)}</span>
+  <span class="meta">修复提案 {proposal_html}</span>
+</header>
+<main>
+  <div id="stage-wrap"><div id="stage"></div>
+  <nav id="pager">
+    <button id="prev">‹</button><button id="next">›</button>
+    <span id="counter"></span>
+    <button id="index-toggle">索引 (I)</button>
+    <span id="hint">← / → 翻页 · Home/End 首尾页 · I 索引 · R 只看恢复</span>
+  </nav></div>
+  <aside id="index">
+    <div class="filters">
+      <input id="index-filter" type="text" placeholder="过滤标题/步骤">
+      <label><input type="checkbox" id="only-recovery"> 只看恢复</label>
+    </div>
+    <div id="index-list"></div>
+  </aside>
+</main>
+<script>
+const PAGES = {pages_json};
+const stage = document.getElementById('stage');
+const counter = document.getElementById('counter');
+const prevButton = document.getElementById('prev');
+const nextButton = document.getElementById('next');
+const indexPanel = document.getElementById('index');
+const indexList = document.getElementById('index-list');
+const indexFilter = document.getElementById('index-filter');
+const onlyRecovery = document.getElementById('only-recovery');
+const RECOVERY_KINDS = {json.dumps(sorted(_RECOVERY_KINDS))};
+let current = 0;
+
+function render() {{
+  const page = PAGES[current];
+  const images = (page.images || []).map(item => (
+    `<figure><img src='${{item.src}}' loading='lazy'><figcaption>${{item.caption}}</figcaption></figure>`));
+  const details = (page.details || []).map(([label, value]) => (
+    `<div class='detail'><span class='label'>${{label}}</span><span class='value'>${{value}}</span></div>`)).join('');
+  const step = page.step ? `<span class='step'>步骤 ${{page.step}}</span>` : '';
+  const status = page.status ? `<span class='badge status-${{String(page.status).toLowerCase()}}'>${{page.status}}</span>` : '';
+  const kindLabel = page.kindLabel || page.kind;
+  stage.innerHTML =
+    `<div class='page-head'>${{step}}<span class='kind'>${{kindLabel}}</span><h2>${{page.title}}</h2>${{status}}</div>` +
+    `<div class='shots ${{(page.images || []).length > 1 ? '' : 'single'}}'>${{images.join('') || "<span class=muted>本页无截图</span>"}}</div>` +
+    `<div class='details'>${{details || "<span class=muted>无附加信息</span>"}}</div>` +
+    `<details class='raw'><summary>原始 journal 事件</summary><pre>${{page.raw}}</pre></details>`;
+  stage.scrollTop = 0;
+  counter.textContent = `${{current + 1}} / ${{PAGES.length}}`;
+  prevButton.disabled = current === 0;
+  nextButton.disabled = current === PAGES.length - 1;
+  history.replaceState(null, '', '#p' + (current + 1));
+  renderIndex();
+}}
+
+function renderIndex() {{
+  const query = indexFilter.value.trim().toLowerCase();
+  const recoveryOnly = onlyRecovery.checked;
+  indexList.innerHTML = '';
+  PAGES.forEach((page, position) => {{
+    if (recoveryOnly && !RECOVERY_KINDS.includes(page.kind)) return;
+    const haystack = `${{page.step || ''}} ${{page.title}} ${{page.status || ''}}`.toLowerCase();
+    if (query && !haystack.includes(query)) return;
+    const item = document.createElement('div');
+    item.className = 'item' + (position === current ? ' active' : '');
+    item.innerHTML = `<span class='n'>${{position + 1}}</span>` +
+      `<span>${{page.kindLabel}}${{page.step ? ' · 步骤 ' + page.step : ''}} · ${{page.title}}</span>`;
+    item.onclick = () => {{ current = position; render(); }};
+    indexList.appendChild(item);
+  }});
+  if (!indexList.children.length) {{
+    indexList.innerHTML = "<span class='muted'>没有匹配的页面</span>";
+  }}
+}}
+
+function move(delta) {{
+  const target = current + delta;
+  if (target < 0 || target >= PAGES.length) return;
+  current = target;
+  render();
+}}
+
+prevButton.onclick = () => move(-1);
+nextButton.onclick = () => move(1);
+document.getElementById('index-toggle').onclick = () => indexPanel.classList.toggle('open');
+indexFilter.oninput = renderIndex;
+onlyRecovery.onchange = renderIndex;
+document.addEventListener('keydown', event => {{
+  if (event.target.tagName === 'INPUT') return;
+  if (event.key === 'ArrowRight') {{ move(1); event.preventDefault(); }}
+  else if (event.key === 'ArrowLeft') {{ move(-1); event.preventDefault(); }}
+  else if (event.key === 'Home') {{ current = 0; render(); event.preventDefault(); }}
+  else if (event.key === 'End') {{ current = PAGES.length - 1; render(); event.preventDefault(); }}
+  else if (event.key === 'i' || event.key === 'I') {{ indexPanel.classList.toggle('open'); }}
+  else if (event.key === 'r' || event.key === 'R') {{ onlyRecovery.checked = !onlyRecovery.checked; renderIndex(); }}
+}});
+const requested = parseInt((location.hash || '').replace('#p', ''), 10);
+current = Number.isInteger(requested) && requested >= 1 && requested <= PAGES.length ? requested - 1 : 0;
+render();
+</script></body></html>
 """
     output_path.write_text(html_text, encoding="utf-8")
     return output_path

@@ -431,8 +431,9 @@ def test_recovery_report_renders_decision_and_paired_evidence(tmp_path):
     report = generate_report(tmp_path, tmp_path / "report.html").read_text()
     assert "Before action" in report and "After action" in report
     assert "Close &lt;help&gt;" in report
-    assert "Show recovery events only" in report
-    assert '<tr data-kind="recovery"><td>3</td>' in report
+    assert "只看恢复" in report
+    assert "恢复动作 #1" in report
+    assert '"step": 3' in report
 
 
 def test_import_populates_step_notes_and_preserves_authored_intent(tmp_path):

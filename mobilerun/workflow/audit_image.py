@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +20,21 @@ _COLUMNS = (
     ("cancel", "撤单", 120),
     ("conclusion", "结论", 144),
 )
-_COLORS = {"PASS": "#16803a", "通过": "#16803a", "是": "#16803a",
-           "警告": "#b36b00", "失败": "#c62828", "未知": "#8a4b08", "—": "#777777"}
+_COLORS = {
+    "PASS": "#16803a",
+    "通过": "#16803a",
+    "是": "#16803a",
+    "警告": "#b36b00",
+    "失败": "#c62828",
+    "未知": "#8a4b08",
+    "—": "#777777",
+}
+_UTC8 = timezone(timedelta(hours=8))
+
+
+def _completion_text(completed_at: float | None) -> str:
+    moment = datetime.fromtimestamp(completed_at or time.time(), tz=_UTC8)
+    return f"{moment.year}年{moment.month:02d}月{moment.day:02d}日 {moment:%H:%M:%S}（UTC+8）"
 
 
 def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
@@ -39,7 +54,9 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     for candidate in candidates:
         if candidate.is_file():
             return ImageFont.truetype(str(candidate), size=size)
-    raise OSError("PNG export requires a Chinese font; install Noto Sans CJK or set MOBILERUN_REPORT_FONT")
+    raise OSError(
+        "PNG export requires a Chinese font; install Noto Sans CJK or set MOBILERUN_REPORT_FONT"
+    )
 
 
 def _wrap(text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]:
@@ -57,7 +74,11 @@ def _wrap(text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]:
 
 
 def generate_audit_image(
-    rows: list[dict[str, Any]], output: str | Path, *, summary: dict[str, Any]
+    rows: list[dict[str, Any]],
+    output: str | Path,
+    *,
+    summary: dict[str, Any],
+    completed_at: float | None = None,
 ) -> Path:
     """Write the summary table and all notes as a single lossless PNG."""
     width, margin = 1440, 32
@@ -71,17 +92,21 @@ def generate_audit_image(
     table_top = 132 + len(stats) * 40 + 30
     layouts = []
     for row in rows:
-        cells = [_wrap(str(row.get(key, "—")), body, column_width - 24)
-                 for key, _, column_width in _COLUMNS]
+        cells = [
+            _wrap(str(row.get(key, "—")), body, column_width - 24)
+            for key, _, column_width in _COLUMNS
+        ]
         layouts.append((row, cells, max(72, max(map(len, cells)) * 40 + 24)))
     table_bottom = table_top + 72 + sum(height for _, _, height in layouts)
     if not rows:
         table_bottom += 72
     notes = [f"{row['broker']}：{note}" for row in rows for note in row.get("notes", [])]
-    note_lines = [_wrap(note, note_font, width - 2 * margin - 30)
-                  for note in (notes or ["无异常记录"])]
+    note_lines = [
+        _wrap(note, note_font, width - 2 * margin - 30) for note in (notes or ["无异常记录"])
+    ]
     note_top = table_bottom + 40
-    height = note_top + 58 + sum(len(lines) * 36 + 14 for lines in note_lines) + margin
+    completed_line = f"巡检完成 {_completion_text(completed_at)}"
+    height = note_top + 58 + sum(len(lines) * 36 + 14 for lines in note_lines) + 54 + margin
     picture = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(picture)
     draw.text((margin, 28), "券商巡检汇总", font=title, fill="#222222", anchor="lt")
@@ -113,9 +138,16 @@ def generate_audit_image(
             draw.text((margin + 28, y), line, font=note_font, fill="#333333", anchor="lt")
             y += 36
         y += 14
+    draw.line((margin, y + 6, width - margin, y + 6), fill="#dddddd", width=1)
+    draw.text((margin, y + 20), completed_line, font=note_font, fill="#555555", anchor="lt")
     # The description contains only visible content, making the image searchable
     # without embedding device identifiers, local paths or screenshot evidence.
-    description = ["券商巡检汇总", summary_text, " | ".join(label for _, label, _ in _COLUMNS)]
+    description = [
+        "券商巡检汇总",
+        summary_text,
+        completed_line,
+        " | ".join(label for _, label, _ in _COLUMNS),
+    ]
     description.extend(" | ".join(str(row.get(key, "—")) for key, _, _ in _COLUMNS) for row in rows)
     description.extend(["备注", *(notes or ["无异常记录"])])
     metadata = PngInfo()
