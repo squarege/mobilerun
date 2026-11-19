@@ -73,18 +73,12 @@ def test_generate_report_renders_paged_viewer(tmp_path):
     assert "巡检完成" in report and "UTC+8" in report
     assert "ArrowRight" in report and "ArrowLeft" in report
     assert "只看恢复" in report
-    assert '"kindLabel": "结果"' in report
-    assert '"kindLabel": "观测"' in report
+    assert '"kind": "step"' in report and '"kindLabel": "步骤"' in report
+    assert '"step": 1' in report
     assert "Open settings" in report
     assert '"status": "VERIFIED"' in report
     assert "artifacts/screenshots/shot.png" in report
-    assert (
-        "match_score"
-        not in report.split("PAGES = ", 1)[1]
-        .split("];", 1)[0]
-        .replace('"match_score"', "match_score")
-        or True
-    )  # details render via client side
+    assert "步骤 1 · 前置屏幕" in report
 
 
 def test_recovery_and_divergence_pages_are_indexed(tmp_path):
@@ -140,9 +134,10 @@ def test_recovery_and_divergence_pages_are_indexed(tmp_path):
     assert "Close the help overlay" in report
     assert "Dismiss overlay" in report
     assert "恢复动作 #1" in report
-    assert "状态分岔" in report
-    for caption in ("Before action", "After action"):
+    assert '"kind": "step"' in report and '"step": 3' in report
+    for caption in ("恢复动作 #1 · 前", "恢复动作 #1 · 后"):
         assert caption in report
+    assert '["分岔原因", "state mismatch"]' in report
     # Missing files must not produce broken image entries; the raw event text
     # may still mention the path.
     assert '"src": "missing.png"' not in report

@@ -5,27 +5,14 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 _UTC8 = timezone(timedelta(hours=8))
 
-_KIND_LABELS = {
-    "action": "动作",
-    "observation": "观测",
-    "verify": "校验",
-    "result": "结果",
-    "divergence": "分岔",
-    "recovery-decision": "恢复决策",
-    "recovery-action": "恢复动作",
-    "recovery-verify": "恢复验证",
-    "recovery-status": "恢复结果",
-    "recovery-note": "恢复",
-    "lesson": "经验",
-    "interruption": "中断",
-}
-_RECOVERY_KINDS = {kind for kind in _KIND_LABELS if kind.startswith("recovery")} | {"lesson"}
+_KIND_LABELS = {"step": "步骤", "interruption": "中断"}
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -71,8 +58,6 @@ def _decision_reason(event: dict[str, Any]) -> str:
         return str(reason)
     if event.get("event") == "recovery_llm":
         content = str(event.get("content") or "")
-        import re
-
         match = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL)
         try:
             payload = json.loads(match.group(1) if match else content)
@@ -103,22 +88,6 @@ def _esc(value: Any) -> str:
     return html.escape(str(value))
 
 
-def _step_page(
-    event: dict[str, Any], kind: str, title: str, status: str | None = None
-) -> dict[str, Any]:
-    index = event.get("index", event.get("step_index"))
-    page = {
-        "kind": kind,
-        "step": (int(index) + 1) if index is not None else None,
-        "title": _esc(title),
-        "status": _esc(status or event.get("status")) if (status or event.get("status")) else None,
-        "images": [],
-        "details": [],
-        "raw": _esc(json.dumps(event, ensure_ascii=False)),
-    }
-    return page
-
-
 def _detail(page: dict[str, Any], label: str, value: Any) -> None:
     if value is None or value == "":
         return
@@ -135,19 +104,67 @@ def _image(page: dict[str, Any], src: str | None, caption: str) -> None:
 def _build_pages(
     events: list[dict[str, Any]], run_dir: Path, output_path: Path
 ) -> list[dict[str, Any]]:
-    pages: list[dict[str, Any]] = []
-    started_actions: dict[int, dict[str, Any]] = {}
+    """Aggregate the journal into one continuous page per executed step.
+
+    Flipping through pages reads as the workflow's story: each page carries the
+    step's action, its before/after screenshots, code-side verification
+    results, any divergence, and the full recovery session that belonged to it.
+    Events without a step (interruption) become trailing pages.
+    """
+    asset = lambda value: _relative_asset(run_dir, output_path, value)  # noqa: E731
+    buckets: dict[int, dict[str, Any]] = {}
+    order: list[int] = []
+    trailing: list[dict[str, Any]] = []
+    current: int | None = None
+
+    def bucket(step_number: int | None) -> dict[str, Any] | None:
+        if step_number is None:
+            return None
+        if step_number not in buckets:
+            buckets[step_number] = {
+                "kind": "step",
+                "step": step_number,
+                "title": f"步骤 {step_number}",
+                "status": None,
+                "images": [],
+                "details": [],
+                "recovery": False,
+                "raws": [],
+            }
+            order.append(step_number)
+        return buckets[step_number]
+
+    def attach(page: dict[str, Any] | None, event: dict[str, Any]) -> dict[str, Any] | None:
+        if page is not None:
+            page["raws"].append(_esc(json.dumps(event, ensure_ascii=False)))
+        return page
+
+    def recovery_page(event: dict[str, Any]) -> dict[str, Any] | None:
+        page = bucket(
+            event.get("step_index", current) + 1
+            if isinstance(event.get("step_index", current), int)
+            else current
+        )
+        if page is not None:
+            page["recovery"] = True
+        return attach(page, event)
+
     pending_recovery: dict[str, dict[str, Any]] = {}
     for event in events:
         name = event.get("event")
-        asset = lambda value: _relative_asset(run_dir, output_path, value)  # noqa: E731
         if name == "step":
             index = event.get("index")
+            step_number = int(index) + 1 if index is not None else None
             status = event.get("status")
             if status == "PENDING":
                 continue
+            page = bucket(step_number)
+            if page is None:
+                continue
+            attach(page, event)
+            current = step_number
             if status == "STARTED":
-                page = _step_page(event, "action", _action_summary(event))
+                page["title"] = _esc(_action_summary(event))
                 action = event.get("action") or {}
                 for key, label in (
                     ("intent", "意图"),
@@ -157,26 +174,18 @@ def _build_pages(
                     if action.get(key):
                         _detail(page, label, action[key])
                 _detail(page, "动作", {k: v for k, v in action.items() if k != "pre_state"} or None)
-                if index is not None:
-                    started_actions[int(index)] = page
-                pages.append(page)
             else:
-                page = started_actions.get(index) if index is not None else None
-                if page is not None:
-                    page["status"] = _esc(status)
-                    page["kind"] = "result"
-                    page["title"] = _action_summary(event)
-                    continue
-                page = _step_page(event, "result", _action_summary(event), status)
-                pages.append(page)
-        elif name == "observation":
-            page = _step_page(
-                event, "observation", f"{'前置' if event.get('phase') == 'pre' else '后置'}观测"
-            )
-            _image(page, asset(event.get("screenshot_path")), "屏幕")
-            _detail(page, "匹配分", event.get("match_score"))
-            _detail(page, "匹配说明", event.get("match_reason"))
-            pages.append(page)
+                page["status"] = _esc(status)
+            continue
+
+        page = None
+        if name == "observation":
+            page = bucket(current)
+            if page is not None:
+                phase = "前置" if event.get("phase") == "pre" else "后置"
+                _image(page, asset(event.get("screenshot_path")), f"步骤 {current} · {phase}屏幕")
+                _detail(page, f"{phase}匹配分", event.get("match_score"))
+                _detail(page, f"{phase}匹配说明", event.get("match_reason"))
         elif name in {
             "money_verification",
             "order_status_verification",
@@ -184,107 +193,116 @@ def _build_pages(
             "cancel_target",
             "broker_session",
         }:
-            page = _step_page(event, "verify", event.get("label") or name)
-            verified = event.get("verified")
-            page["status"] = (
-                ("VERIFIED" if verified else "FAILED")
-                if verified is not None
-                else event.get("selected")
-            )
-            for key, label in (
-                ("observed_statuses", "观察状态"),
-                ("observed_candidates", "候选行"),
-                ("target_text", "目标文本"),
-                ("calculated_sum", "计算值"),
-                ("target_value", "目标值"),
-                ("difference", "差值"),
-                ("tolerance", "容差"),
-                ("broker_name", "券商"),
-                ("selected", "选中"),
-                ("login_required", "需要登录"),
-                ("reason", "说明"),
-                ("observed_package", "观察包名"),
-                ("observed_node_count", "节点数"),
-            ):
-                _detail(page, label, event.get(key))
-            pages.append(page)
-        elif name == "divergence":
-            page = _step_page(event, "divergence", "状态分岔", "FAILED")
-            _image(page, asset(event.get("screenshot_path")), "分岔时屏幕")
-            _detail(page, "原因", event.get("reason"))
-            _detail(page, "匹配分", event.get("score"))
-            pages.append(page)
-        elif name == "recovery_llm":
-            page = _step_page(event, "recovery-decision", f"恢复决策 #{event.get('call')}")
-            _detail(page, "决策说明", _decision_reason(event))
-            _detail(page, "模型原始输出", event.get("content"))
-            pages.append(page)
-        elif name in {"recovery_action_started", "recovery_action"}:
-            key = f"{event.get('recovery_id')}#{event.get('action_number')}"
-            page = pending_recovery.get(key)
-            if page is None:
-                page = _step_page(
-                    event, "recovery-action", f"恢复动作 #{event.get('action_number')}"
+            page = bucket(current)
+            if page is not None:
+                labels = {
+                    "money_verification": event.get("label") or "资金核对",
+                    "order_status_verification": f"订单状态核对（{event.get('phase')}）",
+                    "node_text_verification": event.get("label") or "节点文本核对",
+                    "cancel_target": "撤单目标",
+                    "broker_session": "券商会话",
+                }
+                label = labels.get(name, name)
+                verified = event.get("verified")
+                outcome = (
+                    ("通过" if verified else "未通过")
+                    if verified is not None
+                    else ("已选中" if event.get("selected") else None)
                 )
-                _detail(page, "决策说明", event.get("reason"))
-                _detail(page, "动作", event.get("action"))
-                pending_recovery[key] = page
-                pages.append(page)
-            if name == "recovery_action_started":
-                _image(page, asset(event.get("before_screenshot_path")), "Before action")
-            else:
-                _image(page, asset(event.get("before_screenshot_path")), "Before action")
-                _image(page, asset(event.get("screenshot_path")), "After action")
-                page["status"] = "VERIFIED" if event.get("success") else "FAILED"
-                _detail(page, "结果", "成功" if event.get("success") else "失败")
-                if event.get("error"):
-                    _detail(page, "错误", event.get("error"))
-                if event.get("outcome"):
-                    _detail(page, "结果说明", event.get("outcome"))
-        elif name == "recovery_verified":
-            page = _step_page(event, "recovery-verify", "恢复交回验证")
-            page["status"] = "VERIFIED" if event.get("verified") else "FAILED"
-            _image(page, asset(event.get("screenshot_path")), "交回时屏幕")
-            _detail(page, "验证结果", "通过" if event.get("verified") else "未通过")
-            _detail(page, "完成申报", event.get("completed_step"))
-            _detail(page, "原因", event.get("reason"))
-            pages.append(page)
-        elif name in {"recovery", "recovery_timeout"}:
-            page = _step_page(event, "recovery-status", "恢复结果", event.get("status"))
-            _detail(page, "结果", event.get("status"))
-            _detail(page, "说明", event.get("reason"))
-            _detail(page, "模型调用", event.get("llm_calls"))
-            _detail(page, "设备动作", event.get("agent_actions"))
-            pages.append(page)
-        elif name in {
-            "recovery_state",
-            "recovery_observation_failed",
-            "recovery_action_rejected",
-            "input_target_observation",
-            "recovery_lesson_saved",
-            "recovery_lesson_error",
-        }:
-            page = _step_page(
-                event,
-                "recovery-note",
-                {
-                    "recovery_state": "恢复观测",
-                    "recovery_observation_failed": "观测失败",
-                    "recovery_action_rejected": "动作被拒",
-                    "input_target_observation": "输入目标观测",
-                    "recovery_lesson_saved": "保存经验",
-                    "recovery_lesson_error": "经验保存失败",
-                }.get(name, name),
+                observed = event.get("observed_statuses") or event.get("observed_candidates")
+                pieces = [piece for piece in [outcome, observed] if piece not in (None, "", [])]
+                _detail(page, label, " · ".join(str(piece) for piece in pieces) or None)
+                if name == "money_verification":
+                    _detail(page, f"{label}差值", event.get("difference"))
+        elif name == "divergence":
+            page = bucket(
+                event.get("step_index", current) + 1
+                if isinstance(event.get("step_index", current), int)
+                else current
             )
-            _detail(page, "说明", event.get("reason"))
-            _detail(page, "目标", event.get("target"))
-            _detail(page, "内容", event.get("lesson"))
-            pages.append(page)
+            if page is not None:
+                _image(
+                    page, asset(event.get("screenshot_path")), f"步骤 {page['step']} · 分岔时屏幕"
+                )
+                _detail(page, "分岔原因", event.get("reason"))
+                _detail(page, "分岔匹配分", event.get("score"))
+        elif name == "recovery_llm":
+            page = recovery_page(event)
+            if page is not None:
+                _detail(page, f"恢复决策 #{event.get('call')}", _decision_reason(event))
+        elif name in {"recovery_action_started", "recovery_action"}:
+            page = recovery_page(event)
+            if page is not None:
+                key = f"{event.get('recovery_id')}#{event.get('action_number')}"
+                number = event.get("action_number")
+                if name == "recovery_action_started":
+                    _image(
+                        page, asset(event.get("before_screenshot_path")), f"恢复动作 #{number} · 前"
+                    )
+                    _detail(
+                        page,
+                        f"恢复动作 #{number}",
+                        {"动作": event.get("action"), "决策": event.get("reason")} or None,
+                    )
+                    pending_recovery[key] = page
+                else:
+                    _image(
+                        page, asset(event.get("before_screenshot_path")), f"恢复动作 #{number} · 前"
+                    )
+                    _image(page, asset(event.get("screenshot_path")), f"恢复动作 #{number} · 后")
+                    _detail(
+                        page, f"恢复动作 #{number} 结果", "成功" if event.get("success") else "失败"
+                    )
+                    if event.get("error"):
+                        _detail(page, f"恢复动作 #{number} 错误", event.get("error"))
+                    if event.get("outcome"):
+                        _detail(page, f"恢复动作 #{number} 说明", event.get("outcome"))
+        elif name == "recovery_verified":
+            page = recovery_page(event)
+            if page is not None:
+                _image(
+                    page,
+                    asset(event.get("screenshot_path")),
+                    f"步骤 {page['step']} · 恢复交回验证屏幕",
+                )
+                _detail(page, "恢复交回验证", "通过" if event.get("verified") else "未通过")
+                _detail(page, "完成申报", event.get("completed_step"))
+                _detail(page, "交回原因", event.get("reason"))
+        elif name in {"recovery", "recovery_timeout"}:
+            page = recovery_page(event)
+            if page is not None:
+                _detail(page, "恢复结果", event.get("status"))
+                _detail(page, "恢复说明", event.get("reason"))
+        elif name == "recovery_action_rejected":
+            page = recovery_page(event)
+            if page is not None:
+                _detail(page, "恢复动作被拒", event.get("reason"))
+        elif name == "recovery_lesson_saved":
+            page = recovery_page(event)
+            if page is not None:
+                _detail(page, "已保存经验", event.get("lesson"))
         elif name == "interruption":
-            page = _step_page(event, "interruption", "运行中断", event.get("status"))
+            page = {
+                "kind": "interruption",
+                "step": None,
+                "title": "运行中断",
+                "status": _esc(event.get("status") or ""),
+                "images": [],
+                "details": [],
+                "recovery": False,
+                "raws": [_esc(json.dumps(event, ensure_ascii=False))],
+            }
             _image(page, asset(event.get("screenshot_path")), "中断时屏幕")
             _detail(page, "原因", event.get("reason"))
-            pages.append(page)
+            trailing.append(page)
+
+    pages = []
+    for step_number in order:
+        page = buckets[step_number]
+        if page["recovery"]:
+            _detail(page, "—", "本步骤包含 AI 恢复，见下方恢复条目与截图")
+        pages.append(page)
+    pages.extend(trailing)
     return pages
 
 
@@ -409,7 +427,6 @@ const indexPanel = document.getElementById('index');
 const indexList = document.getElementById('index-list');
 const indexFilter = document.getElementById('index-filter');
 const onlyRecovery = document.getElementById('only-recovery');
-const RECOVERY_KINDS = {json.dumps(sorted(_RECOVERY_KINDS))};
 let current = 0;
 
 function render() {{
@@ -431,6 +448,8 @@ function render() {{
   prevButton.disabled = current === 0;
   nextButton.disabled = current === PAGES.length - 1;
   history.replaceState(null, '', '#p' + (current + 1));
+  (PAGES[current + 1] || {{images: []}}).images.forEach(item => {{ const img = new Image(); img.src = item.src; }});
+  (PAGES[current - 1] || {{images: []}}).images.forEach(item => {{ const img = new Image(); img.src = item.src; }});
   renderIndex();
 }}
 
@@ -439,7 +458,7 @@ function renderIndex() {{
   const recoveryOnly = onlyRecovery.checked;
   indexList.innerHTML = '';
   PAGES.forEach((page, position) => {{
-    if (recoveryOnly && !RECOVERY_KINDS.includes(page.kind)) return;
+    if (recoveryOnly && !page.recovery) return;
     const haystack = `${{page.step || ''}} ${{page.title}} ${{page.status || ''}}`.toLowerCase();
     if (query && !haystack.includes(query)) return;
     const item = document.createElement('div');

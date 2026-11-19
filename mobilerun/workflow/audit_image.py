@@ -106,10 +106,11 @@ def generate_audit_image(
     ]
     note_top = table_bottom + 40
     completed_line = f"巡检完成 {_completion_text(completed_at)}"
-    height = note_top + 58 + sum(len(lines) * 36 + 14 for lines in note_lines) + 54 + margin
+    title_line = f"券商巡检汇总 · {completed_line}"
+    height = note_top + 58 + sum(len(lines) * 36 + 14 for lines in note_lines) + margin
     picture = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(picture)
-    draw.text((margin, 28), "券商巡检汇总", font=title, fill="#222222", anchor="lt")
+    draw.text((margin, 28), title_line, font=title, fill="#222222", anchor="lt")
     draw.line((margin, 106, width - margin, 106), fill="#777777", width=2)
     for index, line in enumerate(stats):
         draw.text((margin, 132 + index * 40), line, font=body, fill="#222222", anchor="lt")
@@ -138,8 +139,6 @@ def generate_audit_image(
             draw.text((margin + 28, y), line, font=note_font, fill="#333333", anchor="lt")
             y += 36
         y += 14
-    draw.line((margin, y + 6, width - margin, y + 6), fill="#dddddd", width=1)
-    draw.text((margin, y + 20), completed_line, font=note_font, fill="#555555", anchor="lt")
     # The description contains only visible content, making the image searchable
     # without embedding device identifiers, local paths or screenshot evidence.
     description = [
