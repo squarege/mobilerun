@@ -8,16 +8,16 @@ that were generated during MobileAgent trajectory recording.
 import asyncio
 import json
 import logging
-import re
 import time
 import xml.etree.ElementTree as ET
-from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from mobilerun_core_local.driver.android import AndroidDriver
 
 from mobilerun.agent.utils.trajectory import Trajectory
+from mobilerun.macro.action_spec import ActionSet, action_name
+from mobilerun.macro.actions import BUILTIN_ACTIONS
 from mobilerun.macro.contracts import RecoveryOutcome, RunResult
 from mobilerun.macro.handoff import run_agent_handoff
 from mobilerun.macro.journal import RunJournal
@@ -28,16 +28,15 @@ from mobilerun.macro.state import (
     MACRO_SCHEMA_VERSION,
     UNSUPPORTED_SCHEMA_MESSAGE,
     normalize_ui_state,
+    recovery_page_markers,
+    usable_tap_target,
 )
+from mobilerun.macro.tap_readiness import wait_for_tap_target
 from mobilerun.tools.filters import DetailedFilter
 from mobilerun.tools.formatters import IndexedFormatter
 from mobilerun.tools.ui.provider import AndroidStateProvider
 
 logger = logging.getLogger(__name__)
-
-# Reverse map for legacy key_press macro entries
-_KEYCODE_TO_BUTTON = {4: "back", 3: "home", 66: "enter"}
-
 
 class MacroPlayer:
     """
@@ -68,6 +67,7 @@ class MacroPlayer:
         app_package: Optional[str] = None,
         recovery_memory_path: Optional[str] = None,
         workflow_context: Optional[Dict[str, Any]] = None,
+        action_set: ActionSet | None = None,
     ):
         """
         Initialize the MacroPlayer.
@@ -83,6 +83,9 @@ class MacroPlayer:
         self.state_threshold = state_threshold
         self.state_poll_interval = state_poll_interval
         self.handoff_runner = handoff_runner or run_agent_handoff
+        self.action_specs = dict(action_set.actions if action_set is not None else BUILTIN_ACTIONS)
+        self.recovery_rules = action_set.recovery_rules if action_set is not None else ()
+        self.tap_readiness = action_set.tap_readiness if action_set is not None else ()
         self.recovery_runner = recovery_runner
         if self.recovery_runner is None and on_mismatch == "recover":
             self.recovery_runner = ScopedRecoveryAgent(self)
@@ -111,7 +114,10 @@ class MacroPlayer:
     async def _initialize_driver(self) -> AndroidDriver:
         """Initialize AndroidDriver for the target device."""
         if self.driver is None:
-            self.driver = AndroidDriver(serial=self.device_serial)
+            # Guarded taps read the live Portal tree repeatedly during startup.
+            # Prefer the TCP observation path for runs that use these guards.
+            use_tcp = bool(self.tap_readiness)
+            self.driver = AndroidDriver(serial=self.device_serial, use_tcp=use_tcp)
             await self.driver.connect()
             if getattr(self.driver, "portal", None) is None:
                 # The Portal HTTP server may not be listening yet (e.g. the
@@ -125,7 +131,7 @@ class MacroPlayer:
                         await asyncio.sleep(5.0)
                 except Exception:
                     logger.debug("Portal app launch attempt failed", exc_info=True)
-                retry_driver = AndroidDriver(serial=self.device_serial)
+                retry_driver = AndroidDriver(serial=self.device_serial, use_tcp=use_tcp)
                 try:
                     await retry_driver.connect()
                     if getattr(retry_driver, "portal", None) is not None:
@@ -269,7 +275,7 @@ class MacroPlayer:
         }
 
     async def wait_for_pre_state(
-        self, pre_state: Optional[Dict[str, Any]], step_number: int
+        self, pre_state: Optional[Dict[str, Any]], step_number: int, *, action=None
     ) -> tuple[bool, Optional[Dict[str, Any]], Optional[StateMatchResult]]:
         if not pre_state:
             return True, None, None
@@ -296,6 +302,10 @@ class MacroPlayer:
                 await asyncio.sleep(self.state_poll_interval)
                 continue
             result = compare_states(pre_state, current_state, self.state_threshold)
+            if result.matches and action:
+                reason = self._action_readiness_error(action, current_state)
+                if reason:
+                    result = StateMatchResult(False, result.score, reason)
             if result.matches:
                 return True, current_state, result
 
@@ -309,24 +319,25 @@ class MacroPlayer:
 
             await asyncio.sleep(self.state_poll_interval)
 
-    @staticmethod
-    def _describe_action(action: Dict[str, Any]) -> str:
+    def _action_readiness_error(self, action, state):
+        spec = self.action_specs.get(action_name(action))
+        return spec.readiness_error(action, state) if spec and spec.readiness_error else None
+
+    def _describe_action(self, action: Dict[str, Any]) -> str:
         """Short console-friendly description that never reveals secret values."""
         action_type = action.get("action_type", action.get("type", "unknown"))
         if action_type == "tap_selector":
             selector = action.get("selector") or {}
             detail = str(selector.get("text") or selector.get("resource_id") or "")
-        elif action_type == "ensure_broker_session":
-            detail = str(action.get("broker_name") or "")
         elif action_type == "type_secret":
             detail = str(action.get("secret_id") or "")
-        elif action_type in {"verify_money_sum", "verify_order_status",
-                             "verify_nodes_text_equal", "cancel_active_order"}:
-            detail = str(action.get("label") or action.get("phase") or "")
         elif action_type == "wait":
             detail = f"{action.get('duration', 1.0)}s"
+        elif action_type == "verify_nodes_text_equal":
+            detail = str(action.get("label") or action.get("phase") or "")
         else:
-            detail = ""
+            spec = self.action_specs.get(action_name(action))
+            detail = spec.describe(action) if spec and spec.describe else ""
         return f"{action_type} {detail}".strip()
 
     @staticmethod
@@ -401,502 +412,34 @@ class MacroPlayer:
         )
         return relative_path
 
+    def _tap_readiness_for(self, action):
+        if action_name(action) == "tap_selector":
+            return next((rule for rule in self.tap_readiness if rule.selector == action.get("selector")), None)
+        return None
+
     async def replay_action(
         self, action: Dict[str, Any], current_state: Optional[Dict[str, Any]] = None
     ) -> bool:
-        """
-        Replay a single action.
-
-        Args:
-            action: Action dictionary containing type and parameters
-
-        Returns:
-            True if action was executed successfully, False otherwise
-        """
+        """Dispatch one action from this run's action set."""
+        kind = action_name(action)
+        spec = self.action_specs.get(kind)
+        if spec is None:
+            logger.warning("⚠️  Unknown or disabled action type: %s", kind)
+            return False
         driver = await self._initialize_driver()
-        action_type = action.get("action_type", action.get("type", "unknown"))
-
         try:
-            if action_type == "start_app":
-                package = action.get("package")
-                activity = action.get("activity", None)
-                if package and getattr(driver, "device", None) is not None:
-                    # ``monkey`` reliably starts apps whose launcher activity
-                    # has an intermediate splash screen; it also avoids
-                    # resuming a stale transaction page between workflow runs.
-                    await driver.device.shell(f"am force-stop {package}")
-                    result = await driver.device.shell(f"monkey -p {package} 1")
-                else:
-                    result = await driver.start_app(package, activity)
-                if isinstance(result, str) and result.lower().startswith("failed"):
+            if policy := self._tap_readiness_for(action):
+                logger.info("Waiting for selector %s to be ready", policy.selector)
+                point, reason = await wait_for_tap_target(driver, action, policy, self.state_threshold)
+                if point is None:
+                    logger.warning("Guarded tap target not ready: %s", reason)
+                    self.journal.append("tap_readiness_blocked", selector=policy.selector, reason=reason)
                     return False
-                await asyncio.sleep(5.0)
-                return result is not False
-
-            elif action_type == "stop_app":
-                package = action.get("package") or self.app_package
-                if not package:
-                    logger.error("❌ stop_app requires a package")
-                    return False
-                result = await driver.stop_app(package)
-                if isinstance(result, str) and result.lower().startswith("failed"):
-                    return False
-                return result is not False
-
-            elif action_type == "tap_selector":
-                selector = action.get("selector") or {}
-                state = current_state or await self.get_current_state_snapshot()
-                skip_selectors = action.get("skip_when_visible") or []
-                if isinstance(skip_selectors, dict):
-                    skip_selectors = [skip_selectors]
-                for skip in skip_selectors:
-                    skip_matches = [
-                        node
-                        for node in state.get("nodes", [])
-                        if all(node.get(key) == value for key, value in skip.items())
-                    ]
-                    if skip_matches:
-                        logger.info(
-                            "⏭️ Skipping tap on %s; skip selector visible: %s",
-                            selector,
-                            skip,
-                        )
-                        return True
-                matches = [
-                    node
-                    for node in state.get("nodes", [])
-                    if all(node.get(key) == value for key, value in selector.items())
-                ]
-                if not matches and action.get("optional"):
-                    logger.info(
-                        "⏭️ Optional tap selector %s matched nothing; skipping",
-                        selector,
-                    )
-                    return True
-                if len(matches) != 1:
-                    logger.error(
-                        "❌ Selector matched %s nodes; refusing ambiguous tap: %s",
-                        len(matches),
-                        selector,
-                    )
-                    return False
-                bounds = matches[0].get("bounds") or {}
-                if "center_x" not in bounds or "center_y" not in bounds:
-                    return False
-                logger.info(
-                    "🫰 Tapping selector %s at (%s, %s)",
-                    selector,
-                    bounds["center_x"],
-                    bounds["center_y"],
-                )
-                result = await driver.tap(bounds["center_x"], bounds["center_y"])
-                return result is not False
-
-            elif action_type == "tap":
-                x = action.get("x", 0)
-                y = action.get("y", 0)
-                logger.info(f"🫰 Tapping at ({x}, {y})")
-                result = await driver.tap(x, y)
-                return result is not False
-
-            elif action_type == "swipe":
-                start_x = action.get("start_x", 0)
-                start_y = action.get("start_y", 0)
-                end_x = action.get("end_x", 0)
-                end_y = action.get("end_y", 0)
-                duration_ms = action.get("duration_ms", 300)
-
-                logger.info(
-                    f"👆 Swiping from ({start_x}, {start_y}) to ({end_x}, {end_y}) in {duration_ms}ms"
-                )
-                await driver.swipe(start_x, start_y, end_x, end_y, duration_ms)
-                # Additional wait after swipe for UI to settle
-                await asyncio.sleep(2)
-                return True
-
-            elif action_type == "drag":
-                start_x = action.get("start_x", 0)
-                start_y = action.get("start_y", 0)
-                end_x = action.get("end_x", 0)
-                end_y = action.get("end_y", 0)
-                duration = action.get(
-                    "duration", action.get("duration_ms", 300) / 1000.0
-                )
-
-                logger.info(
-                    f"👆 Dragging from ({start_x}, {start_y}) to ({end_x}, {end_y})"
-                )
-                await driver.drag(start_x, start_y, end_x, end_y, duration)
-                return True
-
-            elif action_type == "input_text":
-                return await self._replay_text_input(
-                    driver, action.get("text", ""), action, current_state or {}
-                )
-
-            elif action_type == "input_node_text":
-                # Deterministic copy of another visible node's text into the
-                # focused/typed field (e.g. mirror the displayed limit-down
-                # price into the price box). No model involvement. The source
-                # node may load asynchronously (market data), so poll briefly.
-                source_selector = action.get("source_selector") or {}
-                deadline = time.monotonic() + float(action.get("source_wait_seconds", 10.0))
-                matches = []
-                while True:
-                    state = current_state or await self.get_current_state_snapshot()
-                    matches = [
-                        node
-                        for node in state.get("nodes", [])
-                        if all(node.get(key) == value for key, value in source_selector.items())
-                    ]
-                    if matches or time.monotonic() >= deadline:
-                        break
-                    current_state = None
-                    await asyncio.sleep(0.5)
-                if len(matches) != 1:
-                    logger.error(
-                        "❌ input_node_text source selector matched %s nodes: %s",
-                        len(matches),
-                        source_selector,
-                    )
-                    return False
-                text = str(matches[0].get("text") or "").strip()
-                if not text:
-                    logger.error("❌ input_node_text source node has empty text")
-                    return False
-                return await self._replay_text_input(
-                    driver, text, {**action, "clear": action.get("clear", True)}, state
-                )
-
-            elif action_type == "verify_nodes_text_equal":
-                # Exact code-side equality check between two visible nodes.
-                # Unlike similarity-based post_state matching, this is binary:
-                # texts must match character for character.
-                source_selector = action.get("source_selector") or {}
-                point = action.get("point") or {}
-                state = current_state or await self.get_current_state_snapshot()
-                nodes = state.get("nodes", [])
-                source_matches = [
-                    node
-                    for node in nodes
-                    if all(node.get(key) == value for key, value in source_selector.items())
-                ]
-                if len(source_matches) != 1:
-                    logger.error(
-                        "❌ verify source selector matched %s nodes: %s",
-                        len(source_matches),
-                        source_selector,
-                    )
-                    return False
-                source_text = str(source_matches[0].get("text") or "").strip()
-
-                target_x = point.get("x")
-                target_y = point.get("y")
-                target_node = None
-                target_area = None
-                for node in nodes:
-                    bounds = node.get("bounds") or {}
-                    try:
-                        inside = (
-                            bounds["left"] <= int(target_x) <= bounds["right"]
-                            and bounds["top"] <= int(target_y) <= bounds["bottom"]
-                        )
-                    except (KeyError, TypeError, ValueError):
-                        continue
-                    if not inside:
-                        continue
-                    text_value = str(node.get("text") or "").strip()
-                    if not text_value:
-                        continue
-                    area = (bounds["right"] - bounds["left"]) * (
-                        bounds["bottom"] - bounds["top"]
-                    )
-                    # The point usually lies inside nested containers; the
-                    # smallest visible node containing it is the real target.
-                    if target_node is None or area < target_area:
-                        target_node = node
-                        target_area = area
-                if target_node is None:
-                    logger.error(
-                        "❌ verify point (%s, %s) hit no node with text", target_x, target_y
-                    )
-                    return False
-                target_text = str(target_node.get("text") or "").strip()
-                verified = source_text == target_text
-                self.journal.append(
-                    "node_text_verification",
-                    label=action.get("label", "node text equality"),
-                    source_text=source_text,
-                    target_text=target_text,
-                    verified=verified,
-                )
-                if not verified:
-                    logger.error(
-                        "❌ verify_nodes_text_equal mismatch: %r != %r",
-                        source_text,
-                        target_text,
-                    )
-                    return False
-                logger.info("✅ verify_nodes_text_equal: %r", source_text)
-                return True
-
-            elif action_type == "verify_money_sum":
-                # Code-side arithmetic check for visible money cells. Points
-                # identify the smallest text node containing each amount; this
-                # avoids depending on a model's numeric reasoning.
-                state = current_state or await self.get_current_state_snapshot()
-                source_values = []
-                source_details = []
-                for source in action.get("sources", []):
-                    node = self._money_node_at_point(state, source)
-                    if node is None:
-                        raise ValueError(f"money source point matched no text node: {source}")
-                    value = self._parse_money(str(node.get("text") or ""))
-                    source_values.append(value)
-                    source_details.append(
-                        {
-                            "label": source.get("label"),
-                            "point": {"x": source.get("x"), "y": source.get("y")},
-                            "text": node.get("text"),
-                            "value": float(value),
-                        }
-                    )
-                target_node = self._money_node_at_point(state, action.get("target") or {})
-                if target_node is None:
-                    raise ValueError("money target point matched no text node")
-                target_text = str(target_node.get("text") or "")
-                target_value = self._parse_money(target_text)
-                tolerance = max(Decimal("0"), Decimal(str(action.get("tolerance", 0.01))))
-                calculated = sum(source_values, Decimal("0.00"))
-                difference = calculated - target_value
-                verified = abs(difference) <= tolerance
-                evidence = {
-                    "sources": source_details,
-                    "target_text": target_text,
-                    "target_value": float(target_value),
-                    "calculated_value": float(calculated),
-                    "difference": float(difference),
-                    "tolerance": float(tolerance),
-                    "verified": verified,
-                }
-                self.journal.append(
-                    "money_verification",
-                    label=action.get("label", "money sum"),
-                    **evidence,
-                )
-                if not verified:
-                    logger.error(
-                        "❌ money sum mismatch: %s vs %s (difference %s)",
-                        calculated,
-                        target_value,
-                        difference,
-                    )
-                    return bool(action.get("continue_on_mismatch", action.get("record_only", False)))
-                logger.info("✅ money sum verified: %s", calculated)
-                return True
-
-            elif action_type == "verify_order_status":
-                def match_order_status(state_now):
-                    raw_statuses = action.get("status_texts", [])
-                    if isinstance(raw_statuses, str):
-                        raw_statuses = raw_statuses.split("|")
-                    expected = [str(value).strip() for value in raw_statuses if str(value).strip()]
-                    mode = action.get("match_mode", "contains")
-                    raw_targets = action.get("target_texts", [])
-                    if isinstance(raw_targets, str):
-                        raw_targets = raw_targets.split("|")
-                    target_texts = [str(value).strip() for value in raw_targets if str(value).strip()]
-                    target_nodes = []
-                    if target_texts:
-                        target_nodes = [
-                            node
-                            for node in state_now.get("nodes", [])
-                            if any(self._status_matches(str(node.get("text") or "").strip(), target, mode) for target in target_texts)
-                        ]
-                    matches = []
-                    observed_candidates = []
-                    phase_keywords = {
-                        "pending": ("申报", "未报"),
-                        "cancelled": ("撤单", "已撤", "待撤"),
-                    }.get(action.get("phase"), ())
-                    for node in state_now.get("nodes", []):
-                        text = str(node.get("text") or "").strip()
-                        if not text:
-                            continue
-                        if target_texts and not target_nodes:
-                            continue
-                        if target_texts and target_nodes:
-                            bounds = node.get("bounds") or {}
-                            try:
-                                node_center_y = (int(bounds["top"]) + int(bounds["bottom"])) / 2
-                                in_target_row = any(
-                                    abs(node_center_y - ((int(target.get("bounds", {}).get("top", 0)) + int(target.get("bounds", {}).get("bottom", 0))) / 2)) <= 140
-                                    for target in target_nodes
-                                )
-                            except (TypeError, ValueError):
-                                in_target_row = False
-                            if not in_target_row:
-                                continue
-                            # Lists are newest-first. An older row for the same
-                            # instrument must not prove this order's outcome.
-                            row_centers = [
-                                (int(target.get("bounds", {}).get("top", 0))
-                                 + int(target.get("bounds", {}).get("bottom", 0))) / 2
-                                for target in target_nodes
-                            ]
-                            nearest_row = min(row_centers, key=lambda y: abs(node_center_y - y))
-                            if nearest_row != min(row_centers):
-                                continue
-                        if phase_keywords and any(keyword in text for keyword in phase_keywords):
-                            observed_candidates.append(text)
-                        if any(self._status_matches(text, candidate, mode) for candidate in expected):
-                            matches.append(text)
-                    return expected, target_texts, target_nodes, matches, observed_candidates
-
-                refresh_retries = min(3, max(0, int(action.get("refresh_retries", 1))))
-                wait_seconds = min(60.0, max(0.0, float(action.get("status_wait_seconds", 0))))
-                deadline = time.monotonic() + wait_seconds
-                refreshes = 0
-                polls = 0
-                state = current_state or await self.get_current_state_snapshot()
-                while True:
-                    expected, target_texts, target_nodes, matches, observed_candidates = match_order_status(state)
-                    verified = bool(matches)
-                    if verified:
-                        break
-                    self.journal.append(
-                        "order_status_poll",
-                        phase=action.get("phase"),
-                        target_found=bool(target_nodes),
-                        observed_candidates=sorted(set(observed_candidates)),
-                        poll=polls,
-                        refreshes=refreshes,
-                    )
-                    # Refresh only the uniquely identified read-only control.
-                    # Subsequent polls observe state; they never repeat a trade.
-                    refresh_nodes = [
-                        node for node in state.get("nodes", [])
-                        if node.get("resource_id") == "com.hexin.plat.android:id/refresh_img"
-                    ]
-                    if refreshes < refresh_retries and len(refresh_nodes) == 1:
-                        bounds = refresh_nodes[0].get("bounds") or {}
-                        if await driver.tap(int(bounds["center_x"]), int(bounds["center_y"])) is False:
-                            break
-                        refreshes += 1
-                        await asyncio.sleep(float(action.get("refresh_settle_seconds", 2.5)))
-                    elif time.monotonic() < deadline:
-                        interval = max(0.01, float(action.get("status_poll_seconds", 0.5)))
-                        await asyncio.sleep(min(interval, deadline - time.monotonic()))
-                    else:
-                        break
-                    polls += 1
-                    state = await self.get_current_state_snapshot()
-                self.journal.append(
-                    "order_status_verification",
-                    label=action.get("label", "order status"),
-                    phase=action.get("phase"),
-                    expected_statuses=expected,
-                    target_texts=target_texts,
-                    target_found=bool(target_nodes),
-                    observed_statuses=sorted(set(matches)),
-                    observed_candidates=sorted(set(observed_candidates)),
-                    verified=verified,
-                )
-                if not verified:
-                    logger.error("❌ order status not found: %s", expected)
-                else:
-                    logger.info("✅ order status verified: %s", sorted(set(matches)))
-                return verified
-
-            elif action_type == "ensure_broker_session":
-                return await self._ensure_broker_session(action)
-
-            elif action_type == "cancel_active_order":
-                # Only cancel in the active section. A history header bounds the
-                # search; multiple or zero current orders are refused rather
-                # than guessed from lookalike history controls.
-                state = current_state or await self.get_current_state_snapshot()
-                target = self._active_cancel_target(state, action)
-                if target is None:
-                    raise ValueError("active order was not uniquely identifiable")
-                bounds = target["bounds"]
-                self.journal.append(
-                    "cancel_target",
-                    label=action.get("label", "active order"),
-                    text=target.get("text"),
-                    bounds=bounds,
-                )
-                result = await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
-                if result is False:
-                    return False
-                await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
-                return True
-
-            elif action_type == "type_secret":
-                secret_id = action.get("secret_id")
-                clear = action.get("clear", False)
-                if not secret_id:
-                    logger.error("❌ Secret macro action is missing secret_id")
-                    return False
-
-                credential_manager = self._load_credential_manager()
-                if credential_manager is None:
-                    detail = (
-                        f": {self._credential_load_error}"
-                        if self._credential_load_error
-                        else ""
-                    )
-                    logger.error(
-                        "❌ Cannot replay secret '%s'; no credentials are available%s",
-                        secret_id,
-                        detail,
-                    )
-                    return False
-
-                try:
-                    secret_value = await credential_manager.resolve_key(secret_id)
-                except Exception as e:
-                    logger.error("❌ Secret '%s' is not available: %s", secret_id, e)
-                    return False
-
-                logger.info("⌨️  Inputting secret: '%s'", secret_id)
-                result = await driver.input_text(secret_value, clear)
-                return result is not False
-
-            elif action_type == "key_press":
-                keycode = action.get("keycode", 0)
-                button = _KEYCODE_TO_BUTTON.get(keycode)
-                if button:
-                    logger.info(f"🔘 Pressing button: {button}")
-                    await driver.press_button(button)
-                else:
-                    logger.warning(f"⚠️  Unknown keycode {keycode}")
-                    return False
-                return True
-
-            elif action_type == "button_press":
-                button = action.get("button", "")
-                logger.info(f"🔘 Pressing button: {button}")
-                await driver.press_button(button)
-                return True
-
-            elif action_type == "back":
-                logger.info("⬅️  Pressing back button")
-                await driver.press_button("back")
-                return True
-
-            elif action_type == "wait":
-                duration = action.get("duration", 1.0)
-                logger.info(f"⏳ Waiting for {duration} seconds")
-                await asyncio.sleep(duration)
-                return True
-
-            else:
-                logger.warning(f"⚠️  Unknown action type: {action_type}")
-                return False
-
+                logger.info("Guarded tap target ready; tapping (%s, %s)", *point)
+                return await driver.tap(*point) is not False
+            return await spec.handler(self, driver, action, current_state)
         except Exception as e:
-            logger.error(f"❌ Error executing action {action_type}: {e}")
+            logger.error("❌ Error executing action %s: %s", kind, e)
             return False
 
     async def replay_macro_result(
@@ -926,8 +469,12 @@ class MacroPlayer:
             last_verified_checkpoint=start_from_step - 1,
             journal_path=str(self.journal.path) if self.journal.path else None,
         )
+        for action in actions:
+            kind = action_name(action)
+            if kind not in self.action_specs:
+                return self._failed_result(result, 0, f"unknown or disabled action type: {kind!r}")
+
         recovered = False
-        recovery_attempts = 0
         side_effect_executed = False
 
         logger.info(f"🎬 Starting macro replay: '{description}'")
@@ -955,19 +502,21 @@ class MacroPlayer:
                 self._describe_action(action),
             )
 
+            guarded_tap = self._tap_readiness_for(action) is not None
             while True:
                 # Entry actions are responsible for establishing their own app
                 # context; requiring the recorder's launcher snapshot here makes
                 # replay depend on launcher layout, date widgets, and icons.
-                if action_type in {"start_app", "wait", "ensure_broker_session"}:
-                    # start_app establishes context; wait is deliberately a
-                    # state-agnostic settling barrier. The next side-effecting
-                    # action still performs the guarded precondition check.
+                spec = self.action_specs.get(action_name(action))
+                if guarded_tap or (spec is not None and spec.establishes_context):
+                    # Guarded taps check their preconditions on the same fresh
+                    # Portal tree used to establish clickability. Start/wait
+                    # actions establish context or settle the page themselves.
                     current_state, match_result = None, None
                     state_matched = True
                 else:
                     state_matched, current_state, match_result = await self.wait_for_pre_state(
-                        action.get("pre_state"), step_number
+                        action.get("pre_state"), step_number, action=action
                     )
                 if state_matched:
                     artifacts = await self._capture_artifacts(step_index, "pre", current_state)
@@ -986,6 +535,7 @@ class MacroPlayer:
                     "step": step_number,
                     "step_index": step_index,
                     "action_type": action_type,
+                    "phase": "pre",
                     "reason": match_result.reason if match_result else "state mismatch",
                     "score": match_result.score if match_result else None,
                     "expected_pre_state": action.get("pre_state") or {},
@@ -1005,6 +555,9 @@ class MacroPlayer:
                     result.total_steps,
                     self.last_divergence["reason"],
                 )
+
+                if self._is_high_risk(action):
+                    return self._failed_result(result, offset, self.last_divergence["reason"], status="BLOCKED")
 
                 if self.on_mismatch == "agent":
                     logger.warning("🤖 Handing off to agent after macro divergence")
@@ -1031,44 +584,18 @@ class MacroPlayer:
 
                 if self.on_mismatch != "recover":
                     return self._failed_result(result, offset, self.last_divergence["reason"])
-                if recovery_attempts >= self.max_recoveries:
+                if result.recovery_attempts >= self.max_recoveries:
                     return self._failed_result(result, offset, "recovery budget exhausted")
                 if self.recovery_runner is None:
                     return self._failed_result(
                         result, offset, "no scoped recovery runner configured"
                     )
 
-                recovery_attempts += 1
-                result.recovery_attempts = recovery_attempts
-                outcome = await self._run_recovery(
-                    description=description,
-                    divergence=self.last_divergence,
-                    current_state=current_state or {},
-                    remaining_actions=all_actions[step_index:],
-                    failed_step_index=step_index,
-                    failed_step_action=action,
-                    last_verified_checkpoint=result.last_verified_checkpoint,
-                    recovery_attempts=recovery_attempts,
-                    recovery_budget={
-                        "max_recoveries": self.max_recoveries,
-                        "max_actions": self.max_recovery_actions,
-                        "max_seconds": self.max_recovery_seconds,
-                    },
-                )
-                result.llm_calls += outcome.llm_calls
+                outcome = await self._attempt_step_recovery(result, description, action)
                 if outcome.agent_actions > self.max_recovery_actions:
                     return self._failed_result(
                         result, offset, "recovery action budget exceeded"
                     )
-                self.journal.append(
-                    "recovery",
-                    step_index=step_index,
-                    status=outcome.status,
-                    reason=outcome.reason,
-                    agent_actions=outcome.agent_actions,
-                    llm_calls=outcome.llm_calls,
-                    metadata=outcome.metadata,
-                )
                 if not outcome.recovered:
                     failure_status = (
                         "UNKNOWN_OUTCOME"
@@ -1108,6 +635,11 @@ class MacroPlayer:
                 action=self._journal_action(action),
             )
             success = completed_by_recovery or await self.replay_action(action, current_state=current_state)
+            if not success and guarded_tap:
+                # Do not let coordinate-based AI recovery bypass the explicit tap guard.
+                self.journal.append("step", index=step_index, step=step_number,
+                                    status="BLOCKED", action_type=action_type)
+                return self._failed_result(result, offset, "guarded tap target not ready or tap failed", status="BLOCKED")
             if not success and not self._is_high_risk(action) and self.on_mismatch == "recover":
                 try:
                     failure_state = await self.get_current_state_snapshot()
@@ -1117,6 +649,7 @@ class MacroPlayer:
                     "step": step_number,
                     "step_index": step_index,
                     "action_type": action_type,
+                    "phase": "action",
                     "reason": f"action failed: {action_type}",
                     "score": None,
                     "expected_pre_state": action.get("pre_state") or {},
@@ -1134,39 +667,13 @@ class MacroPlayer:
                     result.total_steps,
                     self.last_divergence["reason"],
                 )
-                if recovery_attempts < self.max_recoveries and self.recovery_runner is not None:
-                    recovery_attempts += 1
-                    result.recovery_attempts = recovery_attempts
-                    outcome = await self._run_recovery(
-                        description=description,
-                        divergence=self.last_divergence,
-                        current_state=failure_state or {},
-                        remaining_actions=all_actions[step_index:],
-                        failed_step_index=step_index,
-                        failed_step_action=action,
-                        last_verified_checkpoint=result.last_verified_checkpoint,
-                        recovery_attempts=recovery_attempts,
-                        recovery_budget={
-                            "max_recoveries": self.max_recoveries,
-                            "max_actions": self.max_recovery_actions,
-                            "max_seconds": self.max_recovery_seconds,
-                        },
-                    )
-                    result.llm_calls += outcome.llm_calls
-                    self.journal.append(
-                        "recovery",
-                        step_index=step_index,
-                        status=outcome.status,
-                        reason=outcome.reason,
-                        agent_actions=outcome.agent_actions,
-                        llm_calls=outcome.llm_calls,
-                        metadata=outcome.metadata,
-                    )
+                if result.recovery_attempts < self.max_recoveries and self.recovery_runner is not None:
+                    outcome = await self._attempt_step_recovery(result, description, action)
                     if outcome.recovered and outcome.agent_actions <= self.max_recovery_actions:
                         if outcome.status == "RECOVERED_TO_CHECKPOINT" and outcome.checkpoint != step_index:
                             return self._failed_result(result, offset, "unverified recovery checkpoint", status="BLOCKED")
                         rejoined, current_state, completed_by_recovery = await self._verify_recovery_rejoin(
-                            outcome, action, next_action, step_index
+                            outcome, action, next_action, step_index, phase="action"
                         )
                         if not rejoined:
                             return self._failed_result(result, offset, "recovery rejoin verification failed", status="BLOCKED")
@@ -1236,6 +743,35 @@ class MacroPlayer:
             if post_state:
                 if not verified:
                     reason = post_match.reason if post_match else "postcondition failed"
+                    self.last_divergence = {
+                        "step": step_number, "step_index": step_index, "action_type": action_type,
+                        "phase": "post", "reason": reason,
+                        "score": post_match.score if post_match else None,
+                        "expected_pre_state": action.get("pre_state") or {},
+                        "expected_post_state": post_state, "observed_state": observed or {},
+                        "last_verified_checkpoint": result.last_verified_checkpoint,
+                        "remaining_actions": all_actions[step_index:],
+                    }
+                    self.journal.append("divergence", **self.last_divergence, **artifacts)
+                    if (self.on_mismatch == "recover" and not self._is_high_risk(action)
+                            and result.recovery_attempts < self.max_recoveries and self.recovery_runner is not None):
+                        outcome = await self._attempt_step_recovery(result, description, action)
+                        if (outcome.recovered and outcome.agent_actions <= self.max_recovery_actions
+                                and (outcome.status != "RECOVERED_TO_CHECKPOINT"
+                                     or outcome.checkpoint == step_index)):
+                            verified, observed, _ = await self._verify_recovery_rejoin(
+                                outcome, action, next_action, step_index, phase="post"
+                            )
+                            if verified:
+                                verified_recoveries.append(outcome)
+                                recovered = True
+                            else:
+                                reason = "recovery rejoin verification failed"
+                        else:
+                            reason = outcome.reason or outcome.status
+                            if outcome.status == "UNKNOWN_OUTCOME":
+                                return self._failed_result(result, offset, reason, status="UNKNOWN_OUTCOME")
+                if not verified:
                     self.journal.append(
                         "step",
                         index=step_index,
@@ -1283,7 +819,6 @@ class MacroPlayer:
                 await asyncio.sleep(self.delay_between_actions)
 
         result.status = "RECOVERED_AND_RESUMED" if recovered else "MACRO_SUCCESS"
-        result.recovery_attempts = recovery_attempts
         return result
 
     async def replay_macro(
@@ -1299,55 +834,114 @@ class MacroPlayer:
             )
         ).success
 
-    async def _verify_recovery_rejoin(self, outcome, action, next_action, step_index):
-        """Only code-side evidence authorizes resuming or omitting a replay action."""
-        completed = outcome.metadata.get("completed_step") is True
-        if outcome.metadata.get("side_effect_executed") and not completed:
-            self.journal.append("recovery_verified", step_index=step_index, verified=False,
-                                completed_step=False, reason="side-effect action requires completion verification")
-            return False, None, completed
-        expected = action.get("pre_state") or {}
-        distinctive = set()
+    def completion_verifier(self, action):
+        """Use a domain verifier only when the action has no explicit post-state."""
+        spec = self.action_specs.get(action_name(action))
+        return spec.verify_completion if spec and not action.get("post_state") else None
+
+    @staticmethod
+    def _recovery_expected_state(action, next_action, completed):
         if completed:
-            expected = action.get("post_state") or (next_action or {}).get("pre_state") or {}
-            distinctive = self._recovery_page_markers(expected) - self._recovery_page_markers(
-                action.get("pre_state") or {}
+            return action.get("post_state") or (next_action or {}).get("pre_state") or {}
+        return action.get("pre_state") or {}
+
+    def _recovery_rejoin_evidence(self, action, next_action, state, *, completed):
+        """Evaluate the current checkpoint without polling or operating the device."""
+        if completed and (verifier := self.completion_verifier(action)):
+            return verifier(self, action, next_action, state)
+        expected = self._recovery_expected_state(action, next_action, completed)
+        markers = recovery_page_markers(expected)
+        observed_markers = recovery_page_markers(state)
+        if completed:
+            markers -= recovery_page_markers(action.get("pre_state") or {})
+            if not markers:
+                return False, "completion requires distinct UI evidence"
+        if not expected.get("nodes") and not expected.get("phone_state"):
+            return False, "rejoin requires matchable state evidence"
+        phone = state.get("phone_state") or {}
+        if any(value and phone.get(key) != value
+               for key, value in (expected.get("phone_state") or {}).items()
+               if key in {"package", "activity"}):
+            return False, "required app context was not observed"
+        match = compare_states(expected, state, self.state_threshold)
+        if not match.matches:
+            return False, match.reason
+        if markers and not markers.intersection(observed_markers):
+            return False, "page evidence was not observed"
+        if not completed:
+            kind = action.get("action_type", action.get("type"))
+            if kind == "tap_selector":
+                selector = action.get("selector") or {}
+                nodes = [node for node in state.get("nodes", []) if selector and all(
+                    node.get(key) == value for key, value in selector.items()
+                )]
+                if len(nodes) != 1 or not usable_tap_target(nodes[0]):
+                    return False, "replay selector is absent, ambiguous, or disabled"
+            elif not markers:
+                return False, "package-only guard cannot establish a replay checkpoint"
+            if reason := self._action_readiness_error(action, state):
+                return False, reason
+        return True, match.reason
+
+    async def _verify_recovery_rejoin(self, outcome, action, next_action, step_index, *, phase="pre"):
+        """Verify the proposed checkpoint using a fresh observation, not model claims."""
+        completed = outcome.metadata.get("completed_step") is True
+        observed = None
+        if self._is_high_risk(action):
+            verified, reason = False, "high-risk actions cannot be recovered by the agent"
+        elif not completed and (outcome.metadata.get("side_effect_executed") or phase == "post"):
+            verified, reason = False, "already dispatched action requires completion verification"
+        else:
+            try:
+                observed = await self.get_current_state_snapshot()
+            except Exception:
+                observed = {}
+            verified, reason = self._recovery_rejoin_evidence(
+                action, next_action, observed, completed=completed
             )
-            # Package-only guards and unchanged page markers cannot prove that
-            # a step completed, even if incidental bounds/metadata changed.
-            if not expected.get("nodes") or not distinctive:
-                self.journal.append("recovery_verified", step_index=step_index, verified=False,
-                                    completed_step=True, reason="completion requires distinct UI evidence")
-                return False, None, completed
-        verified, observed, match = await self.wait_for_pre_state(expected, step_index + 1)
-        reason = match.reason if match else "no matching state"
-        if not expected.get("nodes") and not (expected.get("phone_state") or {}):
-            verified, reason = False, "rejoin requires matchable state evidence"
-        if verified and any(
-            value and (observed or {}).get("phone_state", {}).get(key) != value
-            for key, value in (expected.get("phone_state") or {}).items()
-            if key in {"package", "activity"}
-        ):
-            verified, reason = False, "required app context was not observed"
-        if verified and completed and not (distinctive & self._recovery_page_markers(observed or {})):
-            verified, reason = False, "distinct completion UI evidence was not observed"
         artifacts = await self._capture_artifacts(
             step_index, f"recovery-verify-{time.time_ns()}", observed
         )
         self.journal.append("recovery_verified", step_index=step_index, verified=verified,
-                            completed_step=completed, reason=reason,
-                            **artifacts)
+                            completed_step=completed, reason=reason, phase=phase, **artifacts)
+        if verified and completed and self.completion_verifier(action):
+            spec = self.action_specs[action_name(action)]
+            if spec.record_completion:
+                spec.record_completion(self, action)
+        if verified and outcome.metadata.get("automatic_rejoin"):
+            logger.info("↪️ Recovery verified; macro resumes at step %s", step_index + (2 if completed else 1))
         return verified, observed, completed
 
-    @staticmethod
-    def _recovery_page_markers(state):
-        return {
-            (node.get("resource_id"), node.get("text"), node.get("content_description"))
-            for node in state.get("nodes", [])
-            if node.get("resource_id") or node.get("text") or node.get("content_description")
-        }
+    async def _attempt_step_recovery(self, result, description, action):
+        divergence = self.last_divergence
+        step_index = divergence["step_index"]
+        result.recovery_attempts += 1
+        outcome = await self._run_recovery(
+            description=description, divergence=divergence,
+            current_state=divergence["observed_state"], remaining_actions=divergence["remaining_actions"],
+            failed_step_index=step_index, failed_step_action=action,
+            last_verified_checkpoint=result.last_verified_checkpoint,
+            recovery_attempts=result.recovery_attempts,
+            recovery_budget={"max_recoveries": self.max_recoveries,
+                             "max_actions": self.max_recovery_actions,
+                             "max_seconds": self.max_recovery_seconds},
+        )
+        result.llm_calls += outcome.llm_calls
+        self.journal.append("recovery", step_index=step_index, status=outcome.status,
+                            reason=outcome.reason, agent_actions=outcome.agent_actions,
+                            llm_calls=outcome.llm_calls, metadata=outcome.metadata)
+        return outcome
 
     async def _run_recovery(self, **context: Any) -> RecoveryOutcome:
+        budget = context.get("recovery_budget") or {}
+        logger.warning(
+            "🤖 AI recovery attempt %s/%s on step %s (≤%s actions, ≤%ss): started",
+            context.get("recovery_attempts"),
+            budget.get("max_recoveries"),
+            (context.get("failed_step_index") or 0) + 1,
+            budget.get("max_actions"),
+            budget.get("max_seconds"),
+        )
         action = context.get("failed_step_action") or {}
         context.update(
             workflow_context=self.workflow_context,
@@ -1356,15 +950,6 @@ class MacroPlayer:
             recovery_lessons=self.recovery_memory.for_step(action),
         )
         self._recovery_progress = {}
-        budget = context.get("recovery_budget") or {}
-        logger.warning(
-            "🤖 AI recovery attempt %s/%s on step %s (≤%s actions, ≤%ss)",
-            context.get("recovery_attempts"),
-            budget.get("max_recoveries"),
-            (context.get("failed_step_index") or 0) + 1,
-            budget.get("max_actions"),
-            budget.get("max_seconds"),
-        )
         try:
             if self.max_recovery_seconds <= 0:
                 outcome = RecoveryOutcome.unrecoverable("recovery time budget is zero")
@@ -1389,13 +974,12 @@ class MacroPlayer:
         logger.warning("🤖 Recovery %s: %s", outcome.status, outcome.reason)
         return outcome
 
-    @staticmethod
-    def _is_high_risk(action: Dict[str, Any]) -> bool:
+    def _is_high_risk(self, action: Dict[str, Any]) -> bool:
         if str(action.get("risk", "")).lower() == "high":
             return True
-        action_type = action.get("action_type", action.get("type", ""))
-        return action_type in {
-            "cancel_active_order",
+        action_type = action_name(action)
+        spec = self.action_specs.get(action_type)
+        return bool(spec and spec.high_risk) or action_type in {
             "send",
             "submit",
             "purchase",
@@ -1404,451 +988,6 @@ class MacroPlayer:
             "authorize",
             "confirm",
         }
-
-    @staticmethod
-    def _status_matches(text: str, candidate: str, mode: str) -> bool:
-        """Match status text, allowing only the content inside parentheses to vary."""
-        normalized_text = text.replace("（", "(").replace("）", ")")
-        normalized_candidate = candidate.replace("（", "(").replace("）", ")")
-        if "(*)" not in normalized_candidate:
-            return (
-                normalized_candidate in normalized_text
-                if mode == "contains"
-                else normalized_candidate == normalized_text
-            )
-        prefix, suffix = normalized_candidate.split("(*)", 1)
-        pattern = re.escape(prefix) + r"\([^()]+\)" + re.escape(suffix)
-        if mode == "contains":
-            return re.search(pattern, normalized_text) is not None
-        return re.fullmatch(pattern, normalized_text) is not None
-
-    @staticmethod
-    def _broker_nodes(state: Dict[str, Any], broker_name: str) -> list[Dict[str, Any]]:
-        # 两种券商行：已添加账户列表（wt_multi_data_item_qs_name / txt_qsname）
-        # 和全页券商选择列表（tv_wt_qs_list_item_label_title / sales_item_text，
-        # 当天未登录过券商时点交易弹出）。
-        return [
-            node
-            for node in state.get("nodes", [])
-            if str(node.get("text") or "").strip() == broker_name
-            and node.get("resource_id") in {
-                "com.hexin.plat.android:id/wt_multi_data_item_qs_name",
-                "com.hexin.plat.android:id/txt_qsname",
-                "com.hexin.plat.android:id/tv_wt_qs_list_item_label_title",
-                "com.hexin.plat.android:id/sales_item_text",
-            }
-        ]
-
-    @staticmethod
-    def _scroll_container_bounds(state: Dict[str, Any]) -> Optional[Dict[str, int]]:
-        candidates = []
-        for node in state.get("nodes", []):
-            resource_id = str(node.get("resource_id") or "").lower()
-            class_name = str(node.get("class") or node.get("class_name") or "").lower()
-            if not any(token in resource_id or token in class_name for token in ("recycler", "scroll", "list")):
-                continue
-            bounds = node.get("bounds") or {}
-            try:
-                area = (int(bounds["right"]) - int(bounds["left"])) * (
-                    int(bounds["bottom"]) - int(bounds["top"])
-                )
-            except (KeyError, TypeError, ValueError):
-                continue
-            if area > 0:
-                candidates.append((area, bounds))
-        if not candidates:
-            return None
-        return max(candidates, key=lambda item: item[0])[1]
-
-    @staticmethod
-    def _state_fingerprint(state: Dict[str, Any]) -> str:
-        values = []
-        for node in state.get("nodes", []):
-            values.append(
-                (
-                    node.get("text"),
-                    node.get("resource_id"),
-                    tuple(sorted((node.get("bounds") or {}).items())),
-                )
-            )
-        return json.dumps(values, ensure_ascii=False, sort_keys=True)
-
-    async def _ensure_broker_session(self, action: Dict[str, Any]) -> bool:
-        """Select and log into a broker when needed, while accepting an existing session."""
-        driver = await self._initialize_driver()
-        broker_name = str(action.get("broker_name") or "").strip()
-        if not broker_name:
-            return False
-
-        async def state():
-            # Wait for semantic navigation evidence, not just a package name
-            # or node count: a splash screen and an ANR also have UI nodes.
-            deadline = time.monotonic() + min(
-                60.0, max(0.0, float(action.get("session_ready_seconds", 15.0)))
-            )
-            ready_ids = {
-                "com.hexin.plat.android:id/title",
-                "com.hexin.plat.android:id/page_title_view",
-                "com.hexin.plat.android:id/qs_name",
-                "com.hexin.plat.android:id/qs_name_text",
-                "com.hexin.plat.android:id/txt_qsname",
-                "com.hexin.plat.android:id/wt_multi_data_item_qs_name",
-                "com.hexin.plat.android:id/weituo_edit_trade_password",
-                "com.hexin.plat.android:id/account_info_view",
-                "com.hexin.plat.android:id/account_layout",
-                "com.hexin.plat.android:id/right_arrow_image",
-                "com.hexin.plat.android:id/arrow_image",
-                "com.hexin.plat.android:id/weituo_btn_login",
-                "com.hexin.plat.android:id/ok_btn",
-                # 全页券商选择列表（当天未登录过券商时点交易弹出，带搜索框）
-                "com.hexin.plat.android:id/sales_list",
-                "com.hexin.plat.android:id/tv_wt_qs_list_item_label_title",
-            }
-            empty_streak = 0
-            polls = 0
-            pokes = 0
-            poke_every = max(1, int(action.get("poke_at_poll", 6)))
-            max_pokes = max(0, int(action.get("max_foreground_pokes", 3)))
-            while True:
-                current = await self.get_current_state_snapshot()
-                nodes = current.get("nodes", [])
-                ready_hits = sum(
-                    1 for node in nodes if node.get("resource_id") in ready_ids
-                )
-                if any(
-                    node.get("resource_id") in ready_ids
-                    and (node.get("resource_id") != "com.hexin.plat.android:id/title"
-                         or str(node.get("text") or "").strip() == "交易")
-                    for node in nodes
-                ):
-                    return current
-                polls += 1
-                # A busy app (splash, webview relayout) can stall the live
-                # accessibility read, making Portal serve a stale cached
-                # snapshot. Foregrounding the target app re-anchors the
-                # window so live reads resume; it is idempotent and safe.
-                if polls % poke_every == 0 and pokes < max_pokes and self.app_package:
-                    pokes += 1
-                    device = getattr(driver, "device", None)
-                    if device is not None:
-                        logger.info(
-                            "🔜 Readiness stalled %s polls; bringing %s to front",
-                            polls,
-                            self.app_package,
-                        )
-                        try:
-                            await device.shell(f"monkey -p {self.app_package} 1")
-                        except Exception as exc:
-                            logger.debug("foreground poke failed: %s", exc)
-                        await asyncio.sleep(
-                            float(action.get("poke_settle_seconds", 2.0))
-                        )
-                # A run of node-less snapshots means the accessibility channel
-                # went dark, not that the app moved; fail fast and name it.
-                empty_streak = empty_streak + 1 if not nodes else 0
-                if empty_streak >= max(1, int(action.get("state_degraded_polls", 4))):
-                    self.journal.append(
-                        "broker_session", broker_name=broker_name, selected=False,
-                        login_required=False, reason="state_observation_degraded",
-                        observed_node_count=len(nodes),
-                    )
-                    return {}
-                if time.monotonic() >= deadline:
-                    self.journal.append(
-                        "broker_session", broker_name=broker_name, selected=False,
-                        login_required=False, reason="session_ui_not_ready",
-                        observed_node_count=len(nodes),
-                        observed_package=(
-                            (current.get("phone_state") or {}).get("packageName")
-                            or (current.get("phone_state") or {}).get("package")
-                        ),
-                        ready_node_count=ready_hits,
-                    )
-                    return {}
-                await asyncio.sleep(max(0.01, float(action.get("session_poll_seconds", 0.5))))
-
-        def nodes_with(current, predicate):
-            return [node for node in current.get("nodes", []) if predicate(node)]
-
-        current = await state()
-        if not current:
-            return False
-        title_nodes = nodes_with(
-            current,
-            lambda node: str(node.get("text") or "").strip() == broker_name
-            and node.get("resource_id") in {
-                "com.hexin.plat.android:id/page_title_view",
-                "com.hexin.plat.android:id/qs_name",
-                "com.hexin.plat.android:id/qs_name_text",
-                # 快速柜台(极速版) panel renders the broker name with this id
-                # until the standard account panel finishes loading.
-                "com.hexin.plat.android:id/txt_qsname",
-            },
-        )
-        password_nodes = nodes_with(
-            current,
-            lambda node: node.get("resource_id") == "com.hexin.plat.android:id/weituo_edit_trade_password"
-            or "交易密码" in str(node.get("text") or ""),
-        )
-
-        if not title_nodes and not password_nodes:
-            transaction_nodes = nodes_with(
-                current,
-                lambda node: node.get("resource_id") == "com.hexin.plat.android:id/title"
-                and str(node.get("text") or "").strip() == "交易",
-            )
-            if len(transaction_nodes) == 1:
-                bounds = transaction_nodes[0].get("bounds") or {}
-                await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
-                await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
-                current = await state()
-                if not current:
-                    return False
-            account_nodes = nodes_with(
-                current,
-                lambda node: node.get("resource_id") in {
-                    "com.hexin.plat.android:id/right_arrow_image",
-                    "com.hexin.plat.android:id/arrow_image",
-                },
-            )
-            if not account_nodes:
-                account_nodes = nodes_with(
-                    current,
-                    lambda node: node.get("resource_id") == "com.hexin.plat.android:id/account_info_view",
-                )
-            if not account_nodes:
-                account_nodes = nodes_with(
-                    current,
-                    lambda node: node.get("resource_id") == "com.hexin.plat.android:id/account_layout",
-                )
-            if len(account_nodes) == 1:
-                bounds = account_nodes[0].get("bounds") or {}
-                await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
-                await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
-                current = await state()
-                if not current:
-                    return False
-            # Some app versions open directly on the broker list and expose
-            # no account_info_view. Continue to the broker card lookup below.
-
-        broker_nodes = self._broker_nodes(current, broker_name)
-        # A null macro parameter means "use the default", not "disable".
-        raw_scrolls = action.get("max_broker_scrolls")
-        max_scrolls = (
-            max(0, int(raw_scrolls)) if raw_scrolls is not None else 12
-        )
-        scroll_attempts = 0
-        previous_fingerprint = self._state_fingerprint(current)
-        while not broker_nodes and scroll_attempts < max_scrolls:
-            # Never scroll a feed, splash screen or system dialog as though
-            # it were the broker list. Require a visible broker-card resource.
-            if not any(
-                node.get("resource_id") in {
-                    "com.hexin.plat.android:id/wt_multi_data_item_qs_name",
-                    "com.hexin.plat.android:id/txt_qsname",
-                    "com.hexin.plat.android:id/tv_wt_qs_list_item_label_title",
-                    "com.hexin.plat.android:id/sales_item_text",
-                }
-                for node in current.get("nodes", [])
-            ):
-                logger.warning("🔍 broker search: no recognizable list rows; stopping")
-                break
-            container = self._scroll_container_bounds(current)
-            bounds = container or {"left": 0, "top": 300, "right": 1080, "bottom": 2200}
-            try:
-                start_x = int((int(bounds["left"]) + int(bounds["right"])) / 2)
-                start_y = max(int(bounds["top"]) + 80, int(bounds["bottom"]) - 180)
-                end_y = min(int(bounds["bottom"]) - 80, int(bounds["top"]) + 260)
-            except (KeyError, TypeError, ValueError) as exc:
-                logger.warning("🔍 broker search: unusable container bounds: %s", exc)
-                break
-            if start_y <= end_y:
-                logger.warning(
-                    "🔍 broker search: container too small to swipe "
-                    "(start %s ≤ end %s); stopping",
-                    start_y,
-                    end_y,
-                )
-                break
-            if await driver.swipe(start_x, start_y, start_x, end_y, int(action.get("scroll_duration_ms", 500))) is False:
-                logger.warning("🔍 broker search: swipe failed on the driver")
-                break
-            scroll_attempts += 1
-            await asyncio.sleep(float(action.get("scroll_settle_seconds", 0.8)))
-            current = await state()
-            broker_nodes = self._broker_nodes(current, broker_name)
-            fingerprint = self._state_fingerprint(current)
-            self.journal.append(
-                "broker_search",
-                broker_name=broker_name,
-                scroll_attempt=scroll_attempts,
-                found=bool(broker_nodes),
-            )
-            if fingerprint == previous_fingerprint:
-                break
-            previous_fingerprint = fingerprint
-        if len(broker_nodes) > 1:
-            return False
-        login_required = False
-        if len(broker_nodes) == 1:
-            bounds = broker_nodes[0].get("bounds") or {}
-            screen_height = float((current.get("screen") or {}).get("height") or 0)
-            center_y = bounds.get("center_y")
-            # 贴近屏幕上下边缘的行是半遮挡的：点按无效甚至被当成滑动。
-            # 先小幅滑动把目标行挪到屏幕中部，再用新坐标点按。
-            if (
-                screen_height
-                and center_y is not None
-                and (center_y > screen_height - 300 or center_y < 300)
-            ):
-                container = self._scroll_container_bounds(current)
-                swipe_bounds = container or {
-                    "left": 0, "top": 300, "right": 1080, "bottom": 2200,
-                }
-                try:
-                    swipe_x = int((int(swipe_bounds["left"]) + int(swipe_bounds["right"])) / 2)
-                    swipe_from = max(int(swipe_bounds["top"]) + 150, int(swipe_bounds["bottom"]) - 400)
-                    swipe_to = min(int(swipe_bounds["bottom"]) - 150, int(swipe_bounds["top"]) + 500)
-                except (KeyError, TypeError, ValueError):
-                    swipe_x = swipe_from = swipe_to = None
-                if swipe_x is not None and swipe_from > swipe_to:
-                    logger.info(
-                        "👆 Broker card %s sits near the screen edge (y=%s); "
-                        "nudging the list before tapping",
-                        broker_name,
-                        center_y,
-                    )
-                    await driver.swipe(swipe_x, swipe_from, swipe_x, swipe_to, 400)
-                    await asyncio.sleep(float(action.get("scroll_settle_seconds", 0.8)))
-                    current = await state()
-                    nudged = self._broker_nodes(current, broker_name)
-                    if len(nudged) == 1:
-                        broker_nodes = nudged
-                        bounds = broker_nodes[0].get("bounds") or {}
-            logger.info(
-                "🫰 Selecting broker card %s at (%s, %s)",
-                broker_name,
-                bounds.get("center_x"),
-                bounds.get("center_y"),
-            )
-            await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
-            await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
-            current = await state()
-            # 坐标可能陈旧或注入丢失：卡片点按后仍停在券商选择页时，
-            # 用最新快照里的行坐标补点一次。
-            re_tapped = False
-            if current and any(
-                node.get("resource_id") == "com.hexin.plat.android:id/sales_list"
-                for node in current.get("nodes", [])
-            ):
-                fresh = self._broker_nodes(current, broker_name)
-                if len(fresh) == 1 and not re_tapped:
-                    re_tapped = True
-                    fresh_bounds = fresh[0].get("bounds") or {}
-                    logger.warning(
-                        "🔁 Broker card tap did not navigate; re-tapping %s "
-                        "at fresh (%s, %s)",
-                        broker_name,
-                        fresh_bounds.get("center_x"),
-                        fresh_bounds.get("center_y"),
-                    )
-                    await driver.tap(
-                        int(fresh_bounds["center_x"]), int(fresh_bounds["center_y"])
-                    )
-                    await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
-                    current = await state()
-            password_nodes = nodes_with(
-                current,
-                lambda node: node.get("resource_id") == "com.hexin.plat.android:id/weituo_edit_trade_password"
-                or "交易密码" in str(node.get("text") or ""),
-            )
-
-        if password_nodes:
-            login_required = True
-            secret_id = action.get("secret_id")
-
-            async def submit_login() -> Optional[Dict[str, Any]]:
-                """Type the secret and tap the single visible login control."""
-                secret_value = await self._resolve_secret(secret_id)
-                if secret_value is None:
-                    return None
-                result = await driver.input_text(secret_value, bool(action.get("clear", False)))
-                if result is False:
-                    return None
-                state_now = await state()
-                login_nodes = nodes_with(
-                    state_now,
-                    lambda node: node.get("resource_id") == "com.hexin.plat.android:id/weituo_btn_login",
-                )
-                if not login_nodes:
-                    login_nodes = nodes_with(
-                        state_now,
-                        lambda node: node.get("resource_id") == "com.hexin.plat.android:id/keyboard_key_imeaction"
-                        and str(node.get("text") or "").strip() == "登录",
-                    )
-                if len(login_nodes) != 1:
-                    return None
-                bounds = login_nodes[0].get("bounds") or {}
-                await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
-                await asyncio.sleep(float(action.get("login_settle_seconds", 3.0)))
-                return await state()
-
-            current = await submit_login()
-            if current is None:
-                return False
-            # A broker gateway may answer the login with a modal (e.g.
-            # 登录超时). Dismiss it and retry the bounded login once; the
-            # retry stays a safe session action, never a trade side effect.
-            for _ in range(max(0, int(action.get("login_dialog_retries", 1)))):
-                dialog_nodes = nodes_with(
-                    current,
-                    lambda node: node.get("resource_id") == "com.hexin.plat.android:id/ok_btn",
-                )
-                if len(dialog_nodes) != 1:
-                    break
-                bounds = dialog_nodes[0].get("bounds") or {}
-                await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
-                await asyncio.sleep(float(action.get("login_settle_seconds", 3.0)))
-                current = await state()
-                password_nodes = nodes_with(
-                    current,
-                    lambda node: node.get("resource_id") == "com.hexin.plat.android:id/weituo_edit_trade_password"
-                    or "交易密码" in str(node.get("text") or ""),
-                )
-                if not password_nodes:
-                    break
-                current = await submit_login()
-                if current is None:
-                    return False
-
-        title_nodes = []
-        for _ in range(max(1, int(action.get("login_settle_polls", 10)))):
-            title_nodes = nodes_with(
-                current,
-                lambda node: str(node.get("text") or "").strip() == broker_name
-                and node.get("resource_id") in {
-                    "com.hexin.plat.android:id/page_title_view",
-                    "com.hexin.plat.android:id/qs_name_text",
-                    # 快速柜台(极速版) panel renders the broker name with this
-                    # id until the standard account panel finishes loading.
-                    "com.hexin.plat.android:id/txt_qsname",
-                },
-            )
-            if title_nodes:
-                break
-            if not current:
-                # state() timed out; polling a dark channel cannot recover.
-                break
-            await asyncio.sleep(float(action.get("login_poll_seconds", 0.5)))
-            current = await state()
-        logged_in = len(title_nodes) == 1
-        self.journal.append(
-            "broker_session",
-            broker_name=broker_name,
-            selected=logged_in,
-            login_required=login_required,
-        )
-        return logged_in
 
     async def _replay_text_input(self, driver, text, action, before):
         """Verify the intended field by identity even when typing reflows the UI."""
@@ -1965,7 +1104,7 @@ class MacroPlayer:
                 return True
         return False
 
-    async def _resolve_secret(self, secret_id: Optional[str]) -> Optional[str]:
+    async def resolve_secret(self, secret_id: Optional[str]) -> Optional[str]:
         if not secret_id:
             return None
         credential_manager = self._load_credential_manager()
@@ -1976,91 +1115,6 @@ class MacroPlayer:
         except Exception:
             logger.error("❌ Secret '%s' is not available", secret_id)
             return None
-
-    @staticmethod
-    def _bounds_top(bounds: Any) -> Optional[int]:
-        if not isinstance(bounds, dict):
-            return None
-        try:
-            return int(bounds["top"])
-        except (KeyError, TypeError, ValueError):
-            return None
-
-    @classmethod
-    def _active_cancel_target(cls, state: Dict[str, Any], action: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        nodes = state.get("nodes", [])
-        history_text = str(action.get("history_header_text") or "其他")
-        history_nodes = [node for node in nodes if str(node.get("text") or "") == history_text]
-        history_top = None
-        if len(history_nodes) == 1:
-            history_top = cls._bounds_top(history_nodes[0].get("bounds"))
-        elif not action.get("allow_missing_history_boundary", False):
-            return None
-        top_selector = action.get("content_top_selector") or {"text": "状态"}
-        top_nodes = [
-            node
-            for node in nodes
-            if all(node.get(key) == value for key, value in top_selector.items())
-        ]
-        if len(top_nodes) != 1:
-            return None
-        top_header = top_nodes[0].get("bounds") or {}
-        try:
-            content_top = int(top_header["bottom"])
-        except (KeyError, TypeError, ValueError):
-            return None
-        raw_allowed = action.get("allowed_cancel_texts")
-        if isinstance(raw_allowed, str):
-            raw_allowed = raw_allowed.split("|")
-        allowed_texts = set(raw_allowed or ["全撤", "撤买", "撤卖", "买入全部撤单", "卖出全部撤单", "买入撤单", "卖出撤单"])
-        preferred = str(action.get("cancel_target_text") or "").strip()
-        candidates = []
-        for node in nodes:
-            if str(node.get("text") or "") not in allowed_texts:
-                continue
-            if preferred and str(node.get("text") or "") != preferred:
-                continue
-            top = cls._bounds_top(node.get("bounds"))
-            if top is None or top < content_top:
-                continue
-            if history_top is not None and top >= history_top:
-                continue
-            candidates.append(node)
-        return candidates[0] if len(candidates) == 1 else None
-
-    @staticmethod
-    def _money_node_at_point(state: Dict[str, Any], point: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        try:
-            x = int(point.get("x"))
-            y = int(point.get("y"))
-        except (TypeError, ValueError):
-            return None
-        selected = None
-        selected_area = None
-        for node in state.get("nodes", []):
-            bounds = node.get("bounds") or {}
-            try:
-                inside = (
-                    bounds["left"] <= x <= bounds["right"]
-                    and bounds["top"] <= y <= bounds["bottom"]
-                )
-            except (KeyError, TypeError, ValueError):
-                continue
-            if not inside or not str(node.get("text") or "").strip():
-                continue
-            area = (bounds["right"] - bounds["left"]) * (bounds["bottom"] - bounds["top"])
-            if selected is None or area < selected_area:
-                selected = node
-                selected_area = area
-        return selected
-
-    @staticmethod
-    def _parse_money(text: str) -> Decimal:
-        cleaned = re.sub(r"[,_元\s]", "", text)
-        match = re.search(r"[-+]?\d+(?:\.\d+)?", cleaned)
-        if not match:
-            raise ValueError(f"no money amount in {text!r}")
-        return Decimal(match.group(0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
     @staticmethod
     def _failed_result(
@@ -2091,6 +1145,8 @@ async def replay_macro_file_result(
     state_timeout: float = 5.0,
     state_threshold: float = 0.85,
     recovery_runner=None,
+    *,
+    action_set: ActionSet | None = None,
 ) -> RunResult:
     """
     Convenience function to replay a macro from a file.
@@ -2112,6 +1168,7 @@ async def replay_macro_file_result(
         state_timeout=state_timeout,
         state_threshold=state_threshold,
         recovery_runner=recovery_runner,
+        action_set=action_set,
     )
 
     try:
@@ -2133,6 +1190,8 @@ async def replay_macro_file(
     on_mismatch: str = "stop",
     state_timeout: float = 5.0,
     state_threshold: float = 0.85,
+    *,
+    action_set: ActionSet | None = None,
 ) -> bool:
     """Backward-compatible boolean wrapper for file replay."""
     result = await replay_macro_file_result(
@@ -2144,6 +1203,7 @@ async def replay_macro_file(
         on_mismatch=on_mismatch,
         state_timeout=state_timeout,
         state_threshold=state_threshold,
+        action_set=action_set,
     )
     return result.success
 
@@ -2157,6 +1217,8 @@ async def replay_macro_folder(
     on_mismatch: str = "stop",
     state_timeout: float = 5.0,
     state_threshold: float = 0.85,
+    *,
+    action_set: ActionSet | None = None,
 ) -> bool:
     """
     Convenience function to replay a macro from a trajectory folder.
@@ -2177,6 +1239,7 @@ async def replay_macro_folder(
         on_mismatch=on_mismatch,
         state_timeout=state_timeout,
         state_threshold=state_threshold,
+        action_set=action_set,
     )
 
     try:

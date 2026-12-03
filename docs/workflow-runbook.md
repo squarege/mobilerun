@@ -57,17 +57,33 @@ mobilerun workflow run order-search --param query=手机 --param environment=sta
 
 参数替换是字面替换，不执行 Python、Shell 或其他表达式。
 
+### 业务能力包
+
+普通工作流只使用内置通用动作。需要券商动作时，在导入草稿时添加 `--capability broker_inspection`，或在草稿的 `workflow.json` 中声明：
+
+```json
+{
+  "capabilities": ["broker_inspection"]
+}
+```
+
+能力包来自项目源码 `mobilerun/capabilities/`，不会从工作流目录加载 Python。校验、回放和 AI 恢复使用同一份动作定义；未启用的业务动作无法通过校验。通用券商巡检 `broker-daily-inspection` 的旧版本缺少 `capabilities` 时仍自动启用券商能力；其他流程如果需要复用，须显式声明。显式填写 `[]` 则关闭业务能力。旧动作名不变，无需改写已发布的 Macro。
+
+脱离工作流直接回放券商 Macro 时，不会读取工作流配置，需在 `mobilerun macro replay` 中明确传入 `--capability broker_inspection`。
+
 ## 5. 异常恢复
 
 ```bash
 mobilerun workflow run order-search --on-divergence recover
 ```
 
-恢复 Agent 会接收整体目标、完整步骤目录、当前分岔、步骤备注、已验证经验和本次恢复的操作历史。它可以使用回放执行器支持的全部设备及业务动作，包括坐标/selector 点击、滑动、输入、应用启停和 `type_secret`。恢复可以回到失败步骤的前置状态，也可以完成该步骤后交回执行器；两条路径都需要代码验证，模型声明完成不能直接续跑。仅有包名的状态不能证明步骤已经完成。未知副作用仍停止并等待核查。
+恢复 Agent 会接收整体目标、完整步骤目录、当前分岔、步骤备注、已验证经验和本次恢复的操作历史。它可以使用本次工作流允许恢复的动作，包括坐标/selector 点击、滑动、输入、应用启停和 `type_secret`。券商专属页面知识及自动弹窗规则只在启用券商能力包、且观测到对应 App 时使用；高风险动作不开放给恢复 Agent。恢复可以回到失败步骤的前置状态，也可以完成该步骤后交回执行器；两条路径都需要代码验证，模型声明完成不能直接续跑。仅有包名的状态不能证明步骤已经完成。未知副作用仍停止并等待核查。
 
 新导入的工作流默认每次恢复最多 20 个动作、300 秒；已有版本显式设置的预算保持有效。每个动作支持 `intent`、`notes` 和 `recovery_notes`，已验证恢复经验保存到本地 `workflows/<id>/recovery/lessons.jsonl`，后续在相同动作契约分岔时自动注入。字段示例、验证规则及与全 AI 模式的区别见 [AI 恢复机制](ai-recovery.md)。
 
 正常路径不调用 LLM；模型调用数记录在 `result.json` 中。
+
+启用 `broker_inspection` 后，底栏「交易」步骤会在最多 20 秒内轮询实时 Portal 控件树（可通过该动作的 `target_ready_seconds` 调整，上限 60 秒）。只有目标 App 已就绪、选择器唯一、目标或同名父控件可点击、且没有检测到已知启动浮层时才点击。过期或降级的快照不作为点击依据；超时停止，不让 AI 用坐标绕过这一步。既有券商工作流不需要修改已发布的 Macro。
 
 会话导航会先等待可识别的交易入口、券商列表或登录控件，默认最多 15 秒；
 `ensure_broker_session` 的 `session_ready_seconds` 和 `session_poll_seconds` 可设置等待预算和轮询间隔。
@@ -83,7 +99,9 @@ mobilerun workflow run order-search --on-divergence recover
 
 ## 6. 执行日志和回顾
 
-每次工作流运行都会在 `workflows/<id>/runs/<run-id>/` 下保存：
+常规工作流在 `workflows/<id>/runs/<run-id>/` 下保存运行证据；券商每日巡检在 `workflows/broker-daily-inspection/runs/YYYY-MM-DD/<run-id>/` 下保存，以 UTC+8 的启动日期分目录。两种目录结构都能通过原有 run ID 查询。
+
+每次运行包含：
 
 - `manifest.json`：工作流版本、设备、配置和运行时间
 - `result.json`：最终状态、完成步骤、恢复次数和失败原因
@@ -91,6 +109,8 @@ mobilerun workflow run order-search --on-divergence recover
 - `artifacts/states/`：每一步的状态快照
 - `artifacts/screenshots/`：每一步的前后截图
 - `repair_proposal.json`：divergence 上下文、恢复模型交互、恢复动作和候选修复动作
+
+券商每日巡检 Skill 使用 `scripts/broker_inspection.sh`，从 `doctor` 前就创建并实时追加对应运行目录里的 `console.log`。标准输出和错误输出同时保留在终端和文件里。用支持跟随模式的日志软件打开预检打印的路径，或运行 `tail -F` 跟踪该文件。预检不通过也会留下日志；仅有预检日志的目录不参与最新运行报告的选择。独立调用 `doctor` 或 `broker-run` 不会自动关联两条命令的输出。日志可能含业务信息，仅在本地保留。
 
 生成可展开的 HTML 时间线：
 
@@ -148,6 +168,7 @@ mobilerun workflow activate <workflow-id> --version <new-version>
 `workflow audit-report` 和 `workflow broker-run` 的审计汇总会同时生成同名 HTML、JSON、PNG。
 HTML 保留完整证据；PNG 仅包含汇总表和备注，可作为群聊分享图片，备注自动换行并完整保留。
 资金核算按分使用十进制数计算，报告中的金额与差值固定显示两位小数，既有浮点日志也按此格式展示。
+`verify_money_sum` 可给各金额坐标指定 `resource_id`，并在 `pre_state.nodes` 声明稳定页面标记。启用后，页面标记齐全、指定金额控件可读时才执行核对；AI 恢复回该状态后，由 Macro 执行原核对动作。金额不相等仍按原规则记录，不会被当成页面未就绪。
 
 ```bash
 uv run mobilerun workflow audit-report \
@@ -156,7 +177,7 @@ uv run mobilerun workflow audit-report \
 ```
 
 命令返回的 `png` 字段是图片路径；单次巡检结果的 `details.audit_summary_png` 指向对应图片。
-同一日期的多份报告仍使用递增后缀，三个文件保持相同文件名主体。
+券商每日巡检的合并汇总默认写入 `workflows/broker-daily-inspection/reports/YYYY-MM-DD/YYYY-MM-DD.{html,json,png}`，以生成时的 UTC+8 日期分目录。指定 `--output` 时使用指定路径。单次汇总和时间线仍保存在各自的运行目录里。同一天的多份汇总使用 `_02`、`_03` 等后缀，三个文件保持同名。
 
 图片导出使用本地中文字体。macOS 和 Windows 会自动查找系统字体；Linux 可安装 Noto Sans CJK，
 也可以设置 `MOBILERUN_REPORT_FONT` 指向本地字体文件。

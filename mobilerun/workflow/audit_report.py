@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from mobilerun.workflow.audit_image import generate_audit_image
+from mobilerun.workflow.run_paths import find_run_dir, list_run_dirs
 
 logger = logging.getLogger(__name__)
 
@@ -312,17 +313,12 @@ def collect_audit_rows(
     for workflow_id, run_id in refs:
         runs_dir = root / workflow_id / "runs"
         if run_id:
-            candidates = [runs_dir / run_id]
+            run_dir = find_run_dir(runs_dir, run_id)
         else:
-            candidates = (
-                sorted(path for path in runs_dir.iterdir() if path.is_dir())
-                if runs_dir.exists()
-                else []
-            )
-            candidates = candidates[-1:]
-        for run_dir in candidates:
-            if run_dir.is_dir():
-                rows.append(build_audit_row(run_dir))
+            candidates = list_run_dirs(runs_dir, evidence="manifest.json")
+            run_dir = candidates[-1] if candidates else None
+        if run_dir is not None:
+            rows.append(build_audit_row(run_dir))
     return rows
 
 
@@ -348,7 +344,7 @@ def generate_audit_report(rows: list[dict[str, Any]], output: str | Path) -> Pat
     completed_at = _latest_finished_at(rows)
     from mobilerun.workflow.audit_image import _completion_text
 
-    completed_line = f"巡检完成 {_completion_text(completed_at)}"
+    completed_line = _completion_text(completed_at)
     passed = sum(row["conclusion"] == "PASS" for row in rows)
     failed = sum(row["conclusion"] == "失败" for row in rows)
     warnings = sum(row["conclusion"] == "警告" for row in rows)
@@ -407,9 +403,9 @@ def generate_audit_report(rows: list[dict[str, Any]], output: str | Path) -> Pat
     note_html = "".join(f"<li>{html.escape(note)}</li>" for note in notes) or "<li>无异常记录</li>"
     content = f"""<!doctype html>
 <html lang='zh-CN'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>券商巡检汇总</title><style>
+<title>移动端巡检</title><style>
 body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:32px;color:#222}}h1{{font-size:24px;border-bottom:1px solid #777;padding-bottom:8px}}h1 .completed{{font-size:15px;color:#555;font-weight:400;margin-left:10px}}.summary{{font-size:18px;margin:12px 0 20px}}table{{border-collapse:collapse;width:100%;font-size:16px}}th,td{{border-bottom:1px solid #ddd;padding:9px 12px;text-align:left}}th{{font-weight:500}}td{{color:#333}}.status-pass,.status-通过,.status-是{{color:#16803a}}.status-警告{{color:#b36b00}}.status-失败{{color:#c62828}}.status-未知{{color:#8a4b08}}.status-—{{color:#777}}ul{{padding-left:24px}}.broker-card{{margin-top:28px;border:1px solid #ddd;border-radius:8px;padding:16px}}.evidence-grid{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}}.shots{{display:flex;gap:12px;flex-wrap:wrap}}figure{{margin:0;max-width:260px}}figure img{{width:100%;max-height:420px;object-fit:contain;border:1px solid #ddd;border-radius:6px;background:#f6f6f6}}figcaption{{font-size:13px;margin-top:4px;color:#555}}.muted{{color:#777}}
-</style></head><body><h1>券商巡检汇总 <small class='completed'>{completed_line}</small></h1>
+</style></head><body><h1>移动端巡检 <small class='completed'>{completed_line}</small></h1>
 <div class='summary'>通过 {passed} / 警告 {warnings} / 失败 {failed} / 未知 {unknown}（共 {len(rows)} 家券商）</div>
 <table><thead><tr><th>券商</th><th>站点连通性</th><th>登录到 KSGT</th><th>资金查询</th><th>下单</th><th>撤单</th><th>结论</th></tr></thead>
 <tbody>{"".join(table_rows) or '<tr><td colspan="7">没有运行记录</td></tr>'}</tbody></table>

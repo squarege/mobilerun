@@ -171,7 +171,7 @@ uv run mobilerun workflow runs <workflow-id>
 
 For each run, report the workflow/version, device serial, status, completed/total steps, failure reason, journal path, and any repair proposal. Read `result.json` and `journal.jsonl` instead of inferring success from console text.
 
-Each run also writes a local evidence bundle under `workflows/<workflow-id>/runs/<run-id>/` with `manifest.json`, `result.json`, `journal.jsonl`, state snapshots in `artifacts/states/`, screenshots in `artifacts/screenshots/`, and, when recovery diverges, `repair_proposal.json`. Generate the reviewable timeline with:
+Each run also writes a local evidence bundle under `workflows/<workflow-id>/runs/<run-id>/` (with a date folder before the run ID for broker inspections) with `manifest.json`, `result.json`, `journal.jsonl`, state snapshots in `artifacts/states/`, screenshots in `artifacts/screenshots/`, and, when recovery diverges, `repair_proposal.json`. Generate the reviewable timeline with:
 
 ```bash
 uv run mobilerun workflow report <workflow-id> [--run-id <run-id>]
@@ -266,4 +266,4 @@ For operational requests, respond with:
 
 If required information is missing, ask only for the smallest missing piece: device serial(s), workflow id/version, target app, desired success check, or whether the action may have side effects. Do not start a real-device run merely to guess.
 
-For broker inspections, prefer the broker-neutral `broker-daily-inspection` workflow plus a local ignored broker profile. The profile provides `broker_name`, `password_secret_id`, pending/cancelled status texts, and current-order boundaries; inject stock code and quantity as parameters. Use `workflow broker-run` so conditional login accepts an existing target session, selects the target broker when needed, and requires an explicit `--confirm-side-effect` before the one-shot order/cancel path. Use `workflow audit-report` to aggregate run IDs into a compact table with connectivity, route, funds, order, cancel, and conclusion columns. Its default report location is `workflows/broker-daily-inspection/reports/YYYY-MM-DD.html`, with a numeric suffix for repeated reports on the same day.
+For daily broker inspections, follow the [broker-daily-inspection skill](../broker-daily-inspection/SKILL.md) for the shared live console log and separate preflight/confirmation steps. Use the broker-neutral workflow plus a local ignored broker profile. The profile provides `broker_name`, `password_secret_id`, pending/cancelled status texts, and current-order boundaries; inject stock code and quantity as parameters. Use `workflow broker-run` so conditional login accepts an existing target session, selects the target broker when needed, and requires an explicit `--confirm-side-effect` before the one-shot order/cancel path. Use the broker skill's summary procedure to aggregate run IDs with `workflow audit-report`.

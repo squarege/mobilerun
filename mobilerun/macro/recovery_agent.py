@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 import uuid
 from typing import Any, Dict
 
@@ -17,34 +18,52 @@ from mobilerun.agent.providers.model_capabilities import (
 )
 from mobilerun.agent.utils.llm_picker import load_llm
 from mobilerun.config_manager.loader import ConfigLoader
+from mobilerun.macro.action_spec import action_name, recovery_actions
+from mobilerun.macro.actions import BUILTIN_ACTIONS
 from mobilerun.macro.contracts import RecoveryOutcome
-from mobilerun.macro.matcher import compare_states
 from mobilerun.macro.recovery_context import redact, state_summary
 
-# Device and business operations use the same executor as deterministic replay.
-RECOVERY_ACTIONS = {
-    "inspect": (),
-    "wait": (),
-    "back": (),
-    "tap": ("x", "y"),
-    "tap_selector": ("selector",),
-    "swipe": ("start_x", "start_y", "end_x", "end_y"),
-    "drag": ("start_x", "start_y", "end_x", "end_y"),
-    "input_text": ("text",),
-    "input_node_text": ("source_selector",),
-    "type_secret": ("secret_id",),
-    "key_press": ("keycode",),
-    "button_press": ("button",),
-    "start_app": ("package",),
-    "stop_app": ("package",),
-    "ensure_broker_session": ("broker_name",),
-    "verify_nodes_text_equal": ("source_selector", "point"),
-    "verify_money_sum": ("sources", "target"),
-    "verify_order_status": ("status_texts",),
-    "cancel_active_order": ("history_header_text",),
-}
+_DEFAULT_RECOVERY_ACTIONS = recovery_actions(BUILTIN_ACTIONS)
+
 
 _JSON_BLOCK = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def _first_json_object(content: str):
+    """Return the first balanced top-level ``{...}`` object in ``content``.
+
+    Recovery models occasionally wrap the required JSON object in prose
+    without markdown fences. A string-aware brace scan locates the object
+    without mistaking braces inside string literals for structure; the
+    scan is only a locator, payload validation still happens afterwards.
+    Returns ``None`` when ``content`` holds no complete object.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    start = None
+    for index, char in enumerate(content):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}":
+            if depth:
+                depth -= 1
+                if depth == 0 and start is not None:
+                    return content[start : index + 1]
+    return None
+
 
 logger = logging.getLogger(__name__)
 
@@ -78,15 +97,46 @@ class ScopedRecoveryAgent:
             self._step_index, f"recovery-{self._session}-before", current_state, action_count=0
         )
 
+        failed_action = context.get("failed_step_action") or {}
+        remaining = context.get("remaining_actions") or []
+        next_action = remaining[1] if len(remaining) > 1 else None
+
+        phase = (context.get("divergence") or {}).get("phase", "pre")
+
+        def checkpoint(state, *, before_action=False):
+            if (not failed_action or self._side_effect_executed
+                    or self.player._is_high_risk(failed_action)):
+                return None
+            # At entry, do not blind-retry an action that just failed. A
+            # domain verifier or a restored postcondition can prove completion.
+            candidates = (True,) if before_action or phase == "post" else (True, False)
+            for completed in candidates:
+                if before_action and phase != "post" and not self.player.completion_verifier(failed_action):
+                    continue
+                verified, reason = self.player._recovery_rejoin_evidence(
+                    failed_action, next_action, state, completed=completed
+                )
+                if verified:
+                    return self._outcome(True, reason, completed_step=completed, automatic_rejoin=True)
+            return None
+
+        if self.player._is_high_risk(failed_action):
+            return self._outcome(False, "high-risk actions cannot be recovered by the agent")
+        if outcome := checkpoint(current_state, before_action=True):
+            return outcome
+
         # Keep proven deterministic fixes available even when the provider is down.
-        if await self._close_known_overlay(current_state):
-            expected = (context.get("failed_step_action") or {}).get("pre_state")
-            if (
-                not expected
-                or compare_states(expected, self._last_state, self.player.state_threshold).matches
-            ):
+        if await self._apply_known_recovery_rule(current_state):
+            if outcome := checkpoint(self._last_state):
+                return outcome
+            if not failed_action:
                 return self._outcome(True, "closed a uniquely identified overlay control")
         current_state = self._last_state if self._history else current_state
+        if phase == "post":
+            context["rejoin_feedback"] = (
+                "The macro already dispatched this step. Restore only its postcondition; "
+                "do not repeat the action. Return done with completed_step=true only if restored."
+            )
         if self.llm is None:
             try:
                 self.llm = self._load_llm()
@@ -95,12 +145,18 @@ class ScopedRecoveryAgent:
 
         # One final model decision is allowed after the last device action, so
         # exhausting the action budget doesn't discard a successful last action.
+        allowed_actions = recovery_actions(self.player.action_specs)
         for _ in range(max_actions * 2 + 1):
             prompt = self._prompt(
                 {**context, "recovery_history": self._history},
                 current_state,
                 len(self._history),
                 max_actions,
+                allowed_actions=allowed_actions,
+                page_notes="".join(
+                    rules.page_notes for rules in self.player.recovery_rules
+                    if rules.applies_to(current_state)
+                ),
             )
             self._calls += 1
             self.player._recovery_progress["llm_calls"] = self._calls
@@ -117,14 +173,18 @@ class ScopedRecoveryAgent:
                 image_attached=any(isinstance(block, ImageBlock) for block in message.blocks),
                 **artifacts,
             )
+            logger.info("⏳ recovery LLM request #%s on step %s: waiting for response",
+                        self._calls, self._step_index + 1)
+            requested_at = time.monotonic()
             try:
                 chat = getattr(self.llm, "achat", None)
                 if callable(chat):
                     response = await chat(messages=[message])
                 else:
                     response = await asyncio.to_thread(self.llm.chat, messages=[message])
+                elapsed = time.monotonic() - requested_at
                 content = self._response_text(response)
-                self._record_llm_exchange(self._calls, content, context)
+                self._record_llm_exchange(self._calls, content, context, elapsed_seconds=elapsed)
                 payload = self._parse_payload(content)
             except asyncio.CancelledError:
                 raise
@@ -140,11 +200,9 @@ class ScopedRecoveryAgent:
                     completed_step=payload.get("completed_step") is True,
                     lesson=str(payload.get("lesson") or reason),
                 )
-                if context.get("failed_step_action"):
-                    remaining = context.get("remaining_actions") or []
-                    next_action = remaining[1] if len(remaining) > 1 else None
+                if failed_action:
                     verified, observed, _ = await self.player._verify_recovery_rejoin(
-                        outcome, context["failed_step_action"], next_action, self._step_index
+                        outcome, failed_action, next_action, self._step_index, phase=phase
                     )
                     if not verified:
                         current_state = observed or await self._safe_state()
@@ -166,7 +224,9 @@ class ScopedRecoveryAgent:
             if len(self._history) >= max_actions:
                 break
             try:
-                action = self._action_payload(payload)
+                action = self._action_payload(payload, allowed_actions)
+                if self.player._is_high_risk(action):
+                    raise ValueError("high-risk actions are not allowed during recovery")
             except (TypeError, ValueError) as exc:
                 self._history.append(
                     {"action": redact(payload), "success": False, "error": str(exc)}
@@ -187,6 +247,9 @@ class ScopedRecoveryAgent:
                     llm_calls=self._calls,
                     actions=self._history,
                 )
+            if success and action["action_type"] != "inspect":
+                if outcome := checkpoint(current_state):
+                    return outcome
 
         return self._outcome(False, "recovery action budget exhausted")
 
@@ -204,14 +267,18 @@ class ScopedRecoveryAgent:
         )
 
     @staticmethod
-    def _action_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _action_payload(
+        payload: Dict[str, Any], allowed_actions: dict[str, tuple[str, ...]] | None = None
+    ) -> Dict[str, Any]:
+        if allowed_actions is None:
+            allowed_actions = _DEFAULT_RECOVERY_ACTIONS
         action = {
             key: value
             for key, value in payload.items()
             if key not in {"action", "reason", "lesson", "completed_step"}
         }
         operation = payload.get("action", payload.get("action_type"))
-        if not isinstance(operation, str) or operation not in RECOVERY_ACTIONS:
+        if not isinstance(operation, str) or operation not in allowed_actions:
             raise ValueError(f"unsupported recovery action: {operation!r}")
         action["action_type"] = operation
         if operation == "tap" and payload.get("selector"):
@@ -221,7 +288,7 @@ class ScopedRecoveryAgent:
             action["duration"] = max(
                 0.0, min(float(payload.get("seconds", payload.get("duration", 0.5))), 30.0)
             )
-        for key in RECOVERY_ACTIONS[operation]:
+        for key in allowed_actions[operation]:
             if key not in action:
                 raise ValueError(f"{operation} requires {key}")
         if operation in {"start_app", "stop_app"} and not re.fullmatch(
@@ -334,27 +401,11 @@ class ScopedRecoveryAgent:
             raise ValueError("no LLM profile is configured")
         return load_llm(profile.provider, **profile.to_load_llm_kwargs())
 
-    # 业务页面语义表：让恢复模型能读懂界面签名，而不是只面对裸节点 dump。
-    # 这是从真实运行教训里记录下来的页面知识（broker-daily-inspection）。
-    _KNOWN_PAGES = (
-        "Known page signatures for this app:\n"
-        "- title+交易 (bottom tab) = app home / trading tab root\n"
-        "- sales_list / tv_wt_qs_list_item_label_title + search box (salse_serch)"
-        " = full-page BROKER SELECTION list shown when trading tab is opened"
-        " without a broker session for the day; rows are broker names to pick"
-        " for login\n"
-        "- wt_multi_data_item_qs_name / txt_qsname = already-added account list"
-        " rows\n"
-        "- weituo_edit_trade_password / weituo_btn_login = broker login page"
-        " (trade password)\n"
-        "- page_title_view / qs_name_text showing the broker name = broker"
-        " trading home (session ok)\n"
-        "- menu_holdings_text 持仓 = broker trading page menus\n"
-    )
 
     @staticmethod
     def _prompt(
-        context: Dict[str, Any], current_state: Dict[str, Any], actions: int, limit: int
+        context: Dict[str, Any], current_state: Dict[str, Any], actions: int, limit: int,
+        *, allowed_actions: dict[str, tuple[str, ...]] | None = None, page_notes: str = "",
     ) -> str:
         safe_context = redact(
             {
@@ -399,7 +450,7 @@ class ScopedRecoveryAgent:
             "Return one JSON object with a short decision explanation in reason and exactly one action. "
             "The action field is a string; other fields contain its parameters.\n"
             "Available actions and required fields: "
-            + json.dumps(RECOVERY_ACTIONS, ensure_ascii=False)
+            + json.dumps(_DEFAULT_RECOVERY_ACTIONS if allowed_actions is None else allowed_actions, ensure_ascii=False)
             + "\nOptional fields: wait.duration (seconds), swipe.duration_ms, drag.duration, "
             "input_text.clear and target_x/target_y, type_secret.clear, start_app.activity. "
             "Other business action parameters follow the corresponding workflow step.\n"
@@ -410,9 +461,11 @@ class ScopedRecoveryAgent:
             "or completed_step=true after actually completing only that failed step. The executor will verify "
             "the postcondition (or the next step's distinct precondition) before skipping its replay. "
             "Never redo verified steps or execute later steps. Never retry an action with unknown side effects. "
+            "Never create, submit, confirm, or cancel an order or perform any other high-risk operation, "
+            "including indirectly through a coordinate tap, selector, or key press. "
             "If you cannot determine the outcome, return action=needs_human with a reason. "
             "A done response may include lesson, a concise reusable observation for this step.\n"
-            + ScopedRecoveryAgent._KNOWN_PAGES
+            + page_notes
             + "Context JSON:\n"
             + json.dumps(safe_context, ensure_ascii=False, default=str)
         )
@@ -433,13 +486,21 @@ class ScopedRecoveryAgent:
     @staticmethod
     def _parse_payload(content: str) -> Dict[str, Any]:
         match = _JSON_BLOCK.search(content)
-        raw = match.group(1) if match else content.strip()
+        if match:
+            raw = match.group(1)
+        else:
+            # Models sometimes prefix or suffix the JSON object with prose
+            # and no markdown fence; extract the first balanced object
+            # instead of failing the whole recovery attempt.
+            raw = _first_json_object(content) or content.strip()
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("recovery response must be a JSON object")
         return payload
 
-    def _record_llm_exchange(self, call: int, content: str, context: Dict[str, Any]) -> None:
+    def _record_llm_exchange(
+        self, call: int, content: str, context: Dict[str, Any], *, elapsed_seconds: float
+    ) -> None:
         """Persist the raw recovery model output to the run journal.
 
         Without this the response is parsed and discarded, leaving only an
@@ -465,8 +526,9 @@ class ScopedRecoveryAgent:
             failed_step_index=context.get("failed_step_index"),
             recovery_id=self._session,
             content=content,
+            elapsed_seconds=round(elapsed_seconds, 3),
         )
-        logger.info("🧠 recovery LLM decision #%s: %s", call, content)
+        logger.info("🧠 recovery LLM decision #%s after %.1fs: %s", call, elapsed_seconds, content)
 
     async def _safe_state(self) -> Dict[str, Any]:
         try:
@@ -544,84 +606,11 @@ class ScopedRecoveryAgent:
             **artifacts,
         )
 
-    async def _close_known_overlay(self, state: Dict[str, Any]) -> bool:
-        """Close only a narrowly identified ad/web overlay control.
-
-        This is intentionally deterministic and conservative: a popup marker
-        must be present and exactly one small, unlabeled, centered bottom
-        control may exist. Ambiguous controls are never clicked.
-        """
-        nodes = state.get("nodes", [])
-        texts = [str(node.get("text") or "") for node in nodes]
-        account_overlay = any(
-            "在线开户" in text or "已有交易账户" in text or "直接登录" in text for text in texts
-        )
-        if account_overlay:
-            return await self._execute_known_action({"action_type": "back"}, current_state=state)
-
-        # Transient network-error dialog (e.g. "请求失败，请稍后再试"): retrying a
-        # failed page load is an idempotent navigation fix, not a business side
-        # effect. Only tap a uniquely labeled retry/confirm control.
-        request_failure = any("请求失败" in text for text in texts)
-        if request_failure:
-            candidates = [
-                node
-                for node in nodes
-                if str(node.get("text") or "") in {"重试", "确定", "好", "知道了"}
-            ]
-            if len(candidates) == 1:
-                bounds = candidates[0].get("bounds") or {}
-                if "center_x" in bounds and "center_y" in bounds:
-                    return await self._execute_known_action(
-                        {
-                            "action_type": "tap",
-                            "x": bounds["center_x"],
-                            "y": bounds["center_y"],
-                        },
-                        current_state=state,
-                    )
-            # No unique retry control: dismiss with back so the guarded step
-            # can re-observe the underlying page.
-            return await self._execute_known_action({"action_type": "back"}, current_state=state)
-
-        has_overlay = any(
-            "pop-layer" in str(node.get("resource_id") or "") or node.get("text") == "pop页面属性"
-            for node in nodes
-        )
-        if not has_overlay:
-            return False
-        screen = state.get("screen") or {}
-        width = float(screen.get("width") or 1080)
-        height = float(screen.get("height") or 2400)
-        candidates = []
-        for node in nodes:
-            bounds = node.get("bounds") or {}
-            if node.get("text") or node.get("resource_id") or node.get("content_description"):
+    async def _apply_known_recovery_rule(self, state: Dict[str, Any]) -> bool:
+        for rules in self.player.recovery_rules:
+            if not rules.applies_to(state) or not (action := rules.known_action(state)):
                 continue
-            if node.get("class") not in {"View", "android.view.View"}:
-                continue
-            try:
-                node_width = bounds["right"] - bounds["left"]
-                node_height = bounds["bottom"] - bounds["top"]
-                center_x = bounds["center_x"]
-                center_y = bounds["center_y"]
-            except (KeyError, TypeError):
-                continue
-            if (
-                45 <= node_width <= 160
-                and 45 <= node_height <= 160
-                and abs(center_x - width / 2) <= width * 0.12
-                and height * 0.65 <= center_y <= height * 0.85
-            ):
-                candidates.append(node)
-        if len(candidates) != 1:
-            return False
-        bounds = candidates[0]["bounds"]
-        return await self._execute_known_action(
-            {
-                "action_type": "tap",
-                "x": bounds["center_x"],
-                "y": bounds["center_y"],
-            },
-            current_state=state,
-        )
+            spec = self.player.action_specs.get(action_name(action))
+            if spec and spec.recovery_fields is not None and not self.player._is_high_risk(action):
+                return await self._execute_known_action(action, current_state=state)
+        return False

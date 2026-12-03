@@ -135,7 +135,12 @@ def test_repair_creates_and_applies_whitelisted_plan_without_activation(tmp_path
     assert registry.validate("settings", version=2).valid
     assert applied["anomaly"]["status"] == "repair_planned"
 
-    target_run = _write_run(root, "target-success", status="MACRO_SUCCESS", diverged=False)
+    target_run = _write_run(
+        root, "2026-04-08_00-01-00_success", status="MACRO_SUCCESS", diverged=False
+    )
+    day_dir = target_run.parent / "2026-04-08"
+    day_dir.mkdir()
+    target_run = target_run.rename(day_dir / target_run.name)
     target_manifest = json.loads((target_run / "manifest.json").read_text())
     target_manifest["workflow_version"] = 2
     (target_run / "manifest.json").write_text(json.dumps(target_manifest))
@@ -143,7 +148,8 @@ def test_repair_creates_and_applies_whitelisted_plan_without_activation(tmp_path
     verified = manager.scan()
     repaired = next(anomaly for anomaly in verified["anomalies"] if anomaly["anomaly_id"] == divergence["anomaly_id"])
     assert repaired["status"] == "repaired"
-    assert repaired["verified_by_run_id"] == "target-success"
+    assert repaired["verified_by_run_id"] == target_run.name
+    assert not any(item["run_id"] == day_dir.name for item in verified["anomalies"])
 
 
 def test_scan_flags_missing_runtime_files_instead_of_skipping(tmp_path):

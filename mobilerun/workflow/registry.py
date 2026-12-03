@@ -8,38 +8,25 @@ import re
 import time
 import uuid
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from mobilerun.capabilities import resolve_capabilities, workflow_capability_names
+from mobilerun.macro.action_spec import action_name
 from mobilerun.macro.contracts import RunResult
 from mobilerun.macro.recovery_context import redact, step_intent
 from mobilerun.macro.replay import MacroPlayer
 from mobilerun.macro.state import MACRO_SCHEMA_VERSION
 from mobilerun.workflow.report import generate_report
+from mobilerun.workflow.run_paths import (
+    BROKER_WORKFLOW_ID,
+    INSPECTION_TZ,
+    find_run_dir,
+    list_run_dirs,
+)
 
 _SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
-_ALLOWED_ACTIONS = {
-    "start_app",
-    "stop_app",
-    "tap",
-    "tap_selector",
-    "swipe",
-    "drag",
-    "input_text",
-    "input_node_text",
-    "verify_nodes_text_equal",
-    "verify_money_sum",
-    "verify_order_status",
-    "ensure_broker_session",
-    "cancel_active_order",
-    "type_secret",
-    "key_press",
-    "button_press",
-    "back",
-    "wait",
-}
-
-
 @dataclass(frozen=True)
 class ValidationReport:
     workflow_id: str
@@ -65,9 +52,7 @@ class WorkflowRegistry:
     @staticmethod
     def _check_id(workflow_id: str) -> None:
         if not _SAFE_ID.fullmatch(workflow_id):
-            raise ValueError(
-                "workflow_id must contain only letters, numbers, '.', '_' or '-'."
-            )
+            raise ValueError("workflow_id must contain only letters, numbers, '.', '_' or '-'.")
 
     def import_macro(
         self,
@@ -77,7 +62,11 @@ class WorkflowRegistry:
         name: Optional[str] = None,
         platform: str = "android",
         parameters: Optional[Dict[str, Any]] = None,
+        capabilities: list[str] | None = None,
     ) -> Dict[str, Any]:
+        selection = {} if capabilities is None else {"capabilities": capabilities}
+        names = workflow_capability_names(workflow_id, selection)
+        resolve_capabilities(names)
         source = Path(source_macro)
         if source.is_dir():
             source = source / "macro.json"
@@ -106,6 +95,7 @@ class WorkflowRegistry:
             "status": "draft",
             "version": version,
             "parameters": parameters or {},
+            "capabilities": names,
             "entry_check": {},
             "completion_check": {},
             "policy": {
@@ -152,11 +142,17 @@ class WorkflowRegistry:
         except (OSError, json.JSONDecodeError) as exc:
             return ValidationReport(workflow_id, version, False, [str(exc)], [], 0)
 
+        try:
+            action_specs = resolve_capabilities(workflow_capability_names(workflow_id, metadata)).actions
+        except ValueError as exc:
+            return ValidationReport(workflow_id, version, False, [str(exc)], [], 0)
+
         completion_check = metadata.get("completion_check") or {}
-        if completion_check and completion_check.get("type") not in {"ui_selector_exists", "package"}:
-            errors.append(
-                f"unsupported completion check: {completion_check.get('type')!r}"
-            )
+        if completion_check and completion_check.get("type") not in {
+            "ui_selector_exists",
+            "package",
+        }:
+            errors.append(f"unsupported completion check: {completion_check.get('type')!r}")
 
         actions = macro.get("actions")
         if not isinstance(actions, list) or not actions:
@@ -169,26 +165,20 @@ class WorkflowRegistry:
             if not isinstance(action, dict):
                 errors.append(f"step {index}: action must be an object")
                 continue
-            action_type = action.get("action_type", action.get("type"))
-            if action_type not in _ALLOWED_ACTIONS:
-                errors.append(f"step {index}: unsupported action type {action_type!r}")
+            action_type = action_name(action)
+            spec = action_specs.get(action_type)
+            if spec is None:
+                errors.append(f"step {index}: unsupported action type {action_type!r} for enabled capabilities")
+            else:
+                for field in spec.required_fields:
+                    if not action.get(field):
+                        errors.append(f"step {index}: {action_type} requires {field}")
             if "pre_state" not in action:
                 errors.append(f"step {index}: missing pre_state")
             elif not isinstance(action["pre_state"], dict):
                 errors.append(f"step {index}: pre_state must be an object")
-            elif not (
-                action["pre_state"].get("nodes")
-                or action["pre_state"].get("phone_state")
-            ):
+            elif not (action["pre_state"].get("nodes") or action["pre_state"].get("phone_state")):
                 warnings.append(f"step {index}: pre_state contains no matchable evidence")
-            if action_type == "type_secret" and not action.get("secret_id"):
-                errors.append(f"step {index}: type_secret requires secret_id")
-            if action_type == "cancel_active_order" and not action.get("history_header_text"):
-                errors.append(f"step {index}: cancel_active_order requires history_header_text")
-            if action_type == "ensure_broker_session" and not action.get("broker_name"):
-                errors.append(f"step {index}: ensure_broker_session requires broker_name")
-            if action_type == "verify_order_status" and not action.get("status_texts"):
-                errors.append(f"step {index}: verify_order_status requires status_texts")
             if action_type == "input_text" and "text" not in action:
                 warnings.append(f"step {index}: input_text contains a fixed value")
 
@@ -257,6 +247,7 @@ class WorkflowRegistry:
                 raise ValueError(f"unsupported repair operation: {kind!r}")
 
         macro["actions"] = actions
+        metadata["capabilities"] = workflow_capability_names(workflow_id, source)
         workflow_dir = self._workflow_dir(workflow_id)
         target_version = self._next_version(workflow_dir)
         version_dir = workflow_dir / "versions" / f"{target_version:04d}"
@@ -287,7 +278,10 @@ class WorkflowRegistry:
         provider: Optional[str] = None,
         model: Optional[str] = None,
         config_path: Optional[str] = None,
+        run_id: Optional[str] = None,
     ) -> RunResult:
+        if run_id is not None and not _SAFE_ID.fullmatch(run_id):
+            raise ValueError("Invalid run ID.")
         metadata = self.inspect(workflow_id, version)
         if metadata.get("status") != "active":
             if allow_draft and version is not None:
@@ -313,18 +307,33 @@ class WorkflowRegistry:
         except ValueError as exc:
             return RunResult(status="FAILED", failure_reason=str(exc))
         macro["actions"] = self.render_actions(macro.get("actions", []), params)
+        capability_names = workflow_capability_names(workflow_id, metadata)
+        action_set = resolve_capabilities(capability_names)
         first_action_type = (macro.get("actions") or [{}])[0].get("action_type")
         last_action_type = (macro.get("actions") or [{}])[-1].get("action_type")
 
         workflow_dir = self._workflow_dir(workflow_id)
-        run_id = f"{time.strftime('%Y-%m-%d_%H-%M-%S')}_{uuid.uuid4().hex[:8]}"
-        run_dir = workflow_dir / "runs" / run_id
-        run_dir.mkdir(parents=True, exist_ok=False)
+        runs_dir = workflow_dir / "runs"
         started_at = time.time()
+        reserved = run_id is not None
+        if run_id is not None:
+            run_dir = find_run_dir(runs_dir, run_id)
+            if run_dir is None or not (run_dir / "console.log").is_file():
+                raise ValueError(f"Run directory was not reserved for console logging: {run_id}")
+        else:
+            tz = INSPECTION_TZ if workflow_id == BROKER_WORKFLOW_ID else None
+            started = datetime.fromtimestamp(started_at, tz=tz)
+            run_id = f"{started:%Y-%m-%d_%H-%M-%S}_{uuid.uuid4().hex[:8]}"
+            if workflow_id == BROKER_WORKFLOW_ID:
+                runs_dir /= started.date().isoformat()
+            run_dir = runs_dir / run_id
+            run_dir.mkdir(parents=True, exist_ok=False)
+        log_details = {"console_log": str(run_dir / "console.log")} if reserved else {}
         manifest = {
             "run_id": run_id,
             "workflow_id": workflow_id,
             "workflow_version": int(metadata["version"]),
+            "capabilities": capability_names,
             "device": device_serial,
             "provider": provider,
             "model": model,
@@ -338,11 +347,19 @@ class WorkflowRegistry:
             "started_at": started_at,
             "run_dir": str(run_dir),
             "artifacts_dir": str(run_dir / "artifacts"),
+            **log_details,
         }
-        self._write_json(run_dir / "manifest.json", manifest)
+        # Claim a reserved directory once, before any device action.
+        try:
+            with (run_dir / "manifest.json").open("x", encoding="utf-8") as file:
+                json.dump(manifest, file, ensure_ascii=False, indent=2)
+                file.write("\n")
+        except FileExistsError as exc:
+            raise ValueError(f"Run directory has already been used: {run_dir}") from exc
         policy = metadata.get("policy") or {}
         player = MacroPlayer(
             device_serial=device_serial,
+            action_set=action_set,
             on_mismatch=on_divergence or policy.get("on_divergence", "stop"),
             provider=provider,
             model=model,
@@ -358,8 +375,10 @@ class WorkflowRegistry:
             app_package=(metadata.get("entry_check") or {}).get("package"),
             recovery_memory_path=str(workflow_dir / "recovery" / "lessons.jsonl"),
             workflow_context={
-                "id": workflow_id, "name": metadata.get("name"),
-                "version": metadata["version"], "run_id": run_id,
+                "id": workflow_id,
+                "name": metadata.get("name"),
+                "version": metadata["version"],
+                "run_id": run_id,
                 "entry_check": metadata.get("entry_check") or {},
                 "completion_check": metadata.get("completion_check") or {},
                 "parameters": manifest["parameters"],
@@ -368,12 +387,31 @@ class WorkflowRegistry:
         if metadata.get("entry_check") and first_action_type != "start_app":
             entry_ok, entry_reason = await self._check_completion(player, metadata["entry_check"])
             if not entry_ok:
-                result = RunResult(status="BLOCKED", total_steps=len(macro.get("actions", [])), failure_reason=entry_reason)
+                result = RunResult(
+                    status="BLOCKED",
+                    total_steps=len(macro.get("actions", [])),
+                    failure_reason=entry_reason,
+                )
                 await player.capture_interruption(result.status, result.failure_reason)
                 self._write_json(run_dir / "result.json", result.as_dict())
-                manifest.update({"finished_at": time.time(), "status": result.status, "result_path": str(run_dir / "result.json"), "journal_path": str(run_dir / "journal.jsonl")})
+                manifest.update(
+                    {
+                        "finished_at": time.time(),
+                        "status": result.status,
+                        "result_path": str(run_dir / "result.json"),
+                        "journal_path": str(run_dir / "journal.jsonl"),
+                    }
+                )
                 self._write_json(run_dir / "manifest.json", manifest)
-                result.details.update({"run_id": run_id, "run_dir": str(run_dir), "manifest_path": str(run_dir / "manifest.json"), "report_path": str(run_dir / "report.html")})
+                result.details.update(
+                    {
+                        "run_id": run_id,
+                        "run_dir": str(run_dir),
+                        "manifest_path": str(run_dir / "manifest.json"),
+                        "report_path": str(run_dir / "report.html"),
+                        **log_details,
+                    }
+                )
                 return result
         result = await player.replay_macro_result(macro)
         if result.success and metadata.get("completion_check") and last_action_type != "stop_app":
@@ -387,9 +425,7 @@ class WorkflowRegistry:
         if player.last_divergence is not None:
             journal_events = self._read_journal(Path(run_dir / "journal.jsonl"))
             recovery_actions = [
-                event
-                for event in journal_events
-                if event.get("event") == "recovery_action"
+                event for event in journal_events if event.get("event") == "recovery_action"
             ]
             candidate_actions = self._candidate_repair_actions(recovery_actions)
             self._write_json(
@@ -440,6 +476,7 @@ class WorkflowRegistry:
                 "run_dir": str(run_dir),
                 "manifest_path": str(run_dir / "manifest.json"),
                 "report_path": str(run_dir / "report.html"),
+                **log_details,
             }
         )
         self._write_json(run_dir / "result.json", result.as_dict())
@@ -503,13 +540,13 @@ class WorkflowRegistry:
         workflow_dir = self._workflow_dir(workflow_id)
         runs_dir = workflow_dir / "runs"
         if run_id is None:
-            candidates = sorted(path for path in runs_dir.iterdir() if path.is_dir()) if runs_dir.exists() else []
+            candidates = list_run_dirs(runs_dir, evidence="manifest.json")
             if not candidates:
                 raise FileNotFoundError(f"workflow {workflow_id!r} has no runs")
             run_dir = candidates[-1]
         else:
-            run_dir = runs_dir / run_id
-        if not run_dir.is_dir():
+            run_dir = find_run_dir(runs_dir, run_id)
+        if run_dir is None:
             raise FileNotFoundError(f"run {run_id!r} was not found")
         output_path = Path(output) if output else run_dir / "report.html"
         return generate_report(run_dir, output_path)
@@ -542,8 +579,11 @@ class WorkflowRegistry:
         return False, last_reason
 
     @staticmethod
-    def render_actions(actions: list[Dict[str, Any]], params: Dict[str, Any]) -> list[Dict[str, Any]]:
+    def render_actions(
+        actions: list[Dict[str, Any]], params: Dict[str, Any]
+    ) -> list[Dict[str, Any]]:
         """Safely substitute ``{{parameter}}`` placeholders without evaluating code."""
+
         def render(value: Any) -> Any:
             if isinstance(value, dict):
                 return {key: render(item) for key, item in value.items()}
@@ -559,9 +599,7 @@ class WorkflowRegistry:
         return [render(action) for action in actions]
 
     @staticmethod
-    def _resolve_params(
-        schema: Dict[str, Any], supplied: Dict[str, Any]
-    ) -> Dict[str, Any]:
+    def _resolve_params(schema: Dict[str, Any], supplied: Dict[str, Any]) -> Dict[str, Any]:
         resolved = dict(supplied)
         for name, spec in schema.items():
             if isinstance(spec, dict):
@@ -579,12 +617,10 @@ class WorkflowRegistry:
 
     def runs(self, workflow_id: str) -> list[Dict[str, Any]]:
         runs_dir = self._workflow_dir(workflow_id) / "runs"
-        if not runs_dir.exists():
-            return []
         results = []
-        for result_path in sorted(runs_dir.glob("*/result.json")):
+        for run_dir in list_run_dirs(runs_dir, evidence="result.json"):
             try:
-                results.append(self._read_json(result_path))
+                results.append(self._read_json(run_dir / "result.json"))
             except json.JSONDecodeError:
                 continue
         return results

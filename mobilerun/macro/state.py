@@ -53,6 +53,63 @@ def node_semantic_key(node: Dict[str, Any]) -> Tuple[Any, ...]:
     )
 
 
+def usable_tap_target(node: Dict[str, Any]) -> bool:
+    bounds = node.get("bounds") or {}
+    return (
+        node.get("enabled") is not False
+        and bounds.get("center_x") is not None
+        and bounds.get("center_y") is not None
+    )
+
+
+def clickable_selector_target(
+    ui_state: Dict[str, Any], selector: Dict[str, Any]
+) -> tuple[Optional[Dict[str, int]], str]:
+    """Match a unique node and its actual clickable control in the raw UI tree."""
+    matches = []
+
+    def walk(elements, parents=()):
+        for element in elements:
+            if not isinstance(element, dict):
+                continue
+            if _normalize_bool(_first_present(element, "visibleToUser", "isVisibleToUser", "visible")) is False:
+                continue
+            node = _normalize_element(element)
+            if node and selector and all(node.get(key) == value for key, value in selector.items()):
+                matches.append((node, parents))
+            walk(element.get("children") or [], (*parents, node) if node else parents)
+
+    walk(_extract_elements(ui_state))
+    if len(matches) != 1:
+        return None, f"selector matched {len(matches)} nodes"
+    node, parents = matches[0]
+    if node.get("enabled") is False:
+        return None, "target is disabled"
+    label = node.get("text") or node.get("content_description")
+    for candidate in (node, *reversed(parents)):
+        if candidate.get("enabled") is False:
+            break
+        # A non-clickable label may sit inside its labeled button. Do not
+        # select an unrelated clickable layout or the entire navigation bar.
+        if candidate is not node and (not label or label not in (
+            candidate.get("text"), candidate.get("content_description")
+        )):
+            continue
+        bounds = candidate.get("bounds") or {}
+        if (candidate.get("clickable") is True and usable_tap_target(candidate)
+                and bounds["left"] < bounds["right"] and bounds["top"] < bounds["bottom"]):
+            return bounds, ""
+    return None, "no enabled clickable control for the selector"
+
+
+def recovery_page_markers(state: Dict[str, Any]) -> set[Tuple[Any, ...]]:
+    return {
+        (node.get("resource_id"), node.get("text"), node.get("content_description"))
+        for node in state.get("nodes", [])
+        if node.get("resource_id") or node.get("text") or node.get("content_description")
+    }
+
+
 def _extract_elements(ui_state: Any) -> List[Dict[str, Any]]:
     if ui_state is None:
         return []

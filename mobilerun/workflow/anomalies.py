@@ -12,6 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from mobilerun.workflow.run_paths import find_run_dir, list_run_dirs
+
 _JSON_BLOCK = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _ANOMALY_STATUSES = {
     "open",
@@ -65,9 +67,7 @@ class AnomalyManager:
 
         for workflow_dir in workflow_dirs:
             current_workflow_id = workflow_dir.name
-            for run_dir in sorted((workflow_dir / "runs").glob("*")):
-                if not run_dir.is_dir():
-                    continue
+            for run_dir in list_run_dirs(workflow_dir / "runs"):
                 if run_id and run_dir.name != run_id:
                     continue
                 evidence = self._read_run_evidence(run_dir)
@@ -81,7 +81,7 @@ class AnomalyManager:
                 if since_ts and started_at and started_at < since_ts:
                     continue
                 self._collect_run_anomalies(
-                    anomalies, run_dir, evidence, scan_id=scan_id
+                    anomalies, run_dir, evidence, scan_id=scan_id, workflow_id=current_workflow_id
                 )
 
         self._collect_repeated_failures(anomalies, scan_id=scan_id)
@@ -102,8 +102,12 @@ class AnomalyManager:
             "anomaly_count": len(anomalies),
             "anomalies": sorted(anomalies.values(), key=_anomaly_sort_key),
             "active_lesson_count": len(self.list_lessons("active")),
-            "primary_lesson_count": len([item for item in self.list_lessons() if item.get("tier") == "primary"]),
-            "secondary_lesson_count": len([item for item in self.list_lessons() if item.get("tier") == "secondary"]),
+            "primary_lesson_count": len(
+                [item for item in self.list_lessons() if item.get("tier") == "primary"]
+            ),
+            "secondary_lesson_count": len(
+                [item for item in self.list_lessons() if item.get("tier") == "secondary"]
+            ),
             "lessons_path": str(self.lessons_path),
             "state_path": str(self.state_path),
         }
@@ -121,7 +125,9 @@ class AnomalyManager:
             values = [item for item in values if item.get("status") == status]
         return sorted(values, key=_lesson_sort_key)
 
-    def update_status(self, anomaly_id: str, status: str, note: Optional[str] = None) -> Dict[str, Any]:
+    def update_status(
+        self, anomaly_id: str, status: str, note: Optional[str] = None
+    ) -> Dict[str, Any]:
         if status not in _ANOMALY_STATUSES:
             valid = ", ".join(sorted(_ANOMALY_STATUSES))
             raise AnomalyError(f"unsupported anomaly status {status!r}; use one of: {valid}")
@@ -160,7 +166,9 @@ class AnomalyManager:
         )
         secondary_only = [item for item in secondary_lessons if item not in lessons]
 
-        def run_triage(primary: list[Dict[str, Any]], secondary: list[Dict[str, Any]]) -> Dict[str, Any]:
+        def run_triage(
+            primary: list[Dict[str, Any]], secondary: list[Dict[str, Any]]
+        ) -> Dict[str, Any]:
             if triage_runner:
                 return triage_runner(anomaly, with_screenshots)
             if ai:
@@ -177,7 +185,11 @@ class AnomalyManager:
             return _static_triage(anomaly, evidence, primary, secondary)
 
         triage = run_triage(lessons, [])
-        if not triage_runner and (triage.get("needs_human") or not triage.get("operations")) and secondary_only:
+        if (
+            not triage_runner
+            and (triage.get("needs_human") or not triage.get("operations"))
+            and secondary_only
+        ):
             triage = run_triage(lessons, secondary_only)
             triage["lesson_disclosure"] = "secondary"
         operations = _validate_operations(triage.get("operations", []), anomaly)
@@ -224,7 +236,9 @@ class AnomalyManager:
             include_secondary=triage.get("lesson_disclosure") == "secondary",
         )
         if triage.get("lesson_disclosure") == "secondary":
-            updated_lessons = [item for item in updated_lessons if item.get("tier") == "secondary"] or updated_lessons
+            updated_lessons = [
+                item for item in updated_lessons if item.get("tier") == "secondary"
+            ] or updated_lessons
         self._append_index(
             {anomaly_id: state["anomalies"][anomaly_id]}, scan_id=f"repair:{plan_id}"
         )
@@ -273,7 +287,11 @@ class AnomalyManager:
                 )
             directories = [self.registry_root / workflow_id]
         else:
-            directories = sorted(path for path in self.registry_root.iterdir() if path.is_dir()) if self.registry_root.exists() else []
+            directories = (
+                sorted(path for path in self.registry_root.iterdir() if path.is_dir())
+                if self.registry_root.exists()
+                else []
+            )
         return [path for path in directories if (path / "versions").exists()]
 
     def _read_run_evidence(self, run_dir: Path) -> Dict[str, Any]:
@@ -292,8 +310,16 @@ class AnomalyManager:
         evidence["result"] = result
         evidence["journal"] = journal
         evidence["proposal"] = proposal
-        errors = [error for error in (manifest_error, result_error, journal_error, proposal_error) if error]
-        missing = [name for name in ("manifest.json", "result.json", "journal.jsonl") if not (run_dir / name).exists()]
+        errors = [
+            error
+            for error in (manifest_error, result_error, journal_error, proposal_error)
+            if error
+        ]
+        missing = [
+            name
+            for name in ("manifest.json", "result.json", "journal.jsonl")
+            if not (run_dir / name).exists()
+        ]
         if missing:
             errors.append(f"missing files: {', '.join(missing)}")
         if errors:
@@ -307,11 +333,12 @@ class AnomalyManager:
         evidence: Dict[str, Any],
         *,
         scan_id: str,
+        workflow_id: str,
     ) -> None:
         manifest = evidence["manifest"]
         result = evidence["result"]
         journal = evidence["journal"]
-        workflow_id = str(manifest.get("workflow_id") or run_dir.parent.parent.name)
+        workflow_id = str(manifest.get("workflow_id") or workflow_id)
         workflow_version = _optional_int(manifest.get("workflow_version")) or 0
         run_id = str(manifest.get("run_id") or run_dir.name)
 
@@ -352,8 +379,13 @@ class AnomalyManager:
 
         status = str(result.get("status") or ("MACRO_SUCCESS" if result else "MISSING_RESULT"))
         if status in {"FAILED", "BLOCKED", "UNKNOWN_OUTCOME", "INFRASTRUCTURE_ERROR"}:
-            severity = {"UNKNOWN_OUTCOME": "critical", "INFRASTRUCTURE_ERROR": "high"}.get(status, "high")
-            failed_step = _optional_int(latest_divergence.get("step_index") if latest_divergence else None) or 0
+            severity = {"UNKNOWN_OUTCOME": "critical", "INFRASTRUCTURE_ERROR": "high"}.get(
+                status, "high"
+            )
+            failed_step = (
+                _optional_int(latest_divergence.get("step_index") if latest_divergence else None)
+                or 0
+            )
             self._add_anomaly(
                 anomalies,
                 workflow_id=workflow_id,
@@ -367,7 +399,10 @@ class AnomalyManager:
                 evidence_paths=[str(run_dir / "result.json"), str(run_dir / "journal.jsonl")],
                 scan_id=scan_id,
             )
-            if result.get("failure_reason") and "budget" in str(result.get("failure_reason")).lower():
+            if (
+                result.get("failure_reason")
+                and "budget" in str(result.get("failure_reason")).lower()
+            ):
                 self._add_anomaly(
                     anomalies,
                     workflow_id=workflow_id,
@@ -437,16 +472,27 @@ class AnomalyManager:
                 run_ids=sorted({item["run_id"] for item in failures}),
             )
             repeated_id = anomalies.get(
-                _repeated_failure_id(workflow_id, workflow_version, failures[0]["run_id"], step_index)
+                _repeated_failure_id(
+                    workflow_id, workflow_version, failures[0]["run_id"], step_index
+                )
             )
             if repeated_id:
                 repeated_id["run_ids"] = sorted({item["run_id"] for item in failures})
                 repeated_id["reason"] = f"{len(failures)} runs failed at this step"
-                repeated_id["evidence_paths"] = sorted({*repeated_id["evidence_paths"], *(item["run_dir"] for item in failures)})
+                repeated_id["evidence_paths"] = sorted(
+                    {*repeated_id["evidence_paths"], *(item["run_dir"] for item in failures)}
+                )
 
     def _apply_repair_verification(self, anomalies: dict[str, Dict[str, Any]]) -> None:
-        plans = [plan for path in self.plans_dir.glob("*.json") if path.is_file() for plan in [_read_json_relaxed(path)[0]]]
-        applied_plans = {str(plan.get("anomaly_id")): plan for plan in plans if plan.get("status") == "applied"}
+        plans = [
+            plan
+            for path in self.plans_dir.glob("*.json")
+            if path.is_file()
+            for plan in [_read_json_relaxed(path)[0]]
+        ]
+        applied_plans = {
+            str(plan.get("anomaly_id")): plan for plan in plans if plan.get("status") == "applied"
+        }
         for anomaly_id, plan in applied_plans.items():
             target_version = _optional_int(plan.get("target_version"))
             if not target_version or anomaly_id not in anomalies:
@@ -456,7 +502,9 @@ class AnomalyManager:
             if target_run is None:
                 continue
             run_dir, manifest, result = target_run
-            if result.get("status") == "MACRO_SUCCESS" and anomaly.get("step_index") not in _failed_step_indices(run_dir):
+            if result.get("status") == "MACRO_SUCCESS" and anomaly.get(
+                "step_index"
+            ) not in _failed_step_indices(run_dir):
                 related_ids = {
                     candidate_id
                     for candidate_id, candidate in anomalies.items()
@@ -468,15 +516,15 @@ class AnomalyManager:
                 related_ids.add(anomaly_id)
                 for candidate_id in related_ids:
                     anomalies[candidate_id]["status"] = "repaired"
-                    anomalies[candidate_id]["verified_by_run_id"] = str(manifest.get("run_id") or run_dir.name)
+                    anomalies[candidate_id]["verified_by_run_id"] = str(
+                        manifest.get("run_id") or run_dir.name
+                    )
 
     def _latest_target_run(
         self, workflow_id: str, target_version: int
     ) -> Optional[tuple[Path, Dict[str, Any], Dict[str, Any]]]:
         matching_runs = []
-        for run_dir in sorted((self.registry_root / workflow_id / "runs").glob("*")):
-            if not run_dir.is_dir():
-                continue
+        for run_dir in list_run_dirs(self.registry_root / workflow_id / "runs"):
             manifest, _ = _read_json_relaxed(run_dir / "manifest.json")
             if _optional_int(manifest.get("workflow_version")) == target_version:
                 matching_runs.append((run_dir, manifest))
@@ -544,51 +592,107 @@ class AnomalyManager:
             previous = existing.get(lesson_id, {})
             prior_status = _lesson_status(previous.get("status") or "active")
             occurrence_times = [
-                _run_started_at(Path(member.get("run_dir", ""))) or float(member.get("last_seen") or 0)
+                _run_started_at(Path(member.get("run_dir", "")))
+                or float(member.get("last_seen") or 0)
                 for member in members
             ]
-            first_seen = min([_run_started_at(Path(member.get("run_dir", ""))) or float(member.get("first_seen") or now) for member in members] + ([float(previous["first_seen"])] if previous.get("first_seen") else []))
-            last_seen = max(occurrence_times + ([float(previous["last_seen"])] if previous.get("last_seen") else []))
-            current_run_ids = sorted({str(item) for member in members for item in ([member.get("run_id", "")] + list(member.get("run_ids", []))) if item})
+            first_seen = min(
+                [
+                    _run_started_at(Path(member.get("run_dir", "")))
+                    or float(member.get("first_seen") or now)
+                    for member in members
+                ]
+                + ([float(previous["first_seen"])] if previous.get("first_seen") else [])
+            )
+            last_seen = max(
+                occurrence_times
+                + ([float(previous["last_seen"])] if previous.get("last_seen") else [])
+            )
+            current_run_ids = sorted(
+                {
+                    str(item)
+                    for member in members
+                    for item in ([member.get("run_id", "")] + list(member.get("run_ids", [])))
+                    if item
+                }
+            )
             prior_run_ids = [] if prior_status == "expired" else list(previous.get("run_ids", []))
             run_ids = sorted(set(current_run_ids) | set(prior_run_ids))
             statuses = [str(member.get("status") or "open") for member in members]
             verified = any(status == "repaired" for status in statuses)
-            all_terminal = all(status in {"dismissed", "false_positive", "repaired"} for status in statuses)
-            new_members = [member for member in members if str(member.get("anomaly_id")) not in set(previous.get("anomaly_ids", []))]
+            all_terminal = all(
+                status in {"dismissed", "false_positive", "repaired"} for status in statuses
+            )
+            new_members = [
+                member
+                for member in members
+                if str(member.get("anomaly_id")) not in set(previous.get("anomaly_ids", []))
+            ]
             regression = prior_status == "verified" and any(
                 str(member.get("status") or "open") != "repaired" for member in new_members
             )
-            status = "active" if regression else "verified" if verified else "dismissed" if all_terminal else "active"
+            status = (
+                "active"
+                if regression
+                else "verified"
+                if verified
+                else "dismissed"
+                if all_terminal
+                else "active"
+            )
             related_plan = max(
-                (plans.get(str(member.get("anomaly_id"))) for member in members if plans.get(str(member.get("anomaly_id")))),
+                (
+                    plans.get(str(member.get("anomaly_id")))
+                    for member in members
+                    if plans.get(str(member.get("anomaly_id")))
+                ),
                 key=lambda item: float(item.get("created_at") or 0),
                 default=None,
             )
-            versions = sorted({_optional_int(member.get("workflow_version")) or 0 for member in members})
+            versions = sorted(
+                {_optional_int(member.get("workflow_version")) or 0 for member in members}
+            )
             verified_run_id = next(
-                (member.get("verified_by_run_id") for member in members if member.get("verified_by_run_id")),
+                (
+                    member.get("verified_by_run_id")
+                    for member in members
+                    if member.get("verified_by_run_id")
+                ),
                 previous.get("verified_by_run_id"),
             )
-            lesson_last_seen = max(
-                last_seen,
-                _run_started_at(self.registry_root / workflow_id / "runs" / str(verified_run_id or "")),
+            verified_run = find_run_dir(
+                self.registry_root / workflow_id / "runs", str(verified_run_id or "")
+            )
+            lesson_last_seen = (
+                max(last_seen, _run_started_at(verified_run)) if verified_run else last_seen
             )
             current_run_count = len(current_run_ids)
             verification_count = int(previous.get("verification_count") or 0)
-            verified_run_id_changed = verified and verified_run_id and verified_run_id != previous.get("verified_by_run_id")
+            verified_run_id_changed = (
+                verified
+                and verified_run_id
+                and verified_run_id != previous.get("verified_by_run_id")
+            )
             if verified_run_id_changed:
                 verification_count += 1
             repair_attempt_count = int(previous.get("repair_attempt_count") or 0)
             latest_plan_id = (related_plan or {}).get("plan_id")
-            latest_plan_unsolved = str((related_plan or {}).get("status")) in {"needs_human", "no_safe_change"}
-            if latest_plan_id and latest_plan_id != previous.get("latest_plan_id") and latest_plan_unsolved:
+            latest_plan_unsolved = str((related_plan or {}).get("status")) in {
+                "needs_human",
+                "no_safe_change",
+            }
+            if (
+                latest_plan_id
+                and latest_plan_id != previous.get("latest_plan_id")
+                and latest_plan_unsolved
+            ):
                 repair_attempt_count += 1
             weight = _lesson_weight(
                 status=status,
                 observed_run_count=current_run_count,
                 verification_count=verification_count,
-                regression_count=int(previous.get("regression_count") or 0) + (1 if regression else 0),
+                regression_count=int(previous.get("regression_count") or 0)
+                + (1 if regression else 0),
                 repair_attempt_count=repair_attempt_count,
                 last_seen=lesson_last_seen,
                 now=now,
@@ -601,16 +705,26 @@ class AnomalyManager:
                 "source_versions": versions,
                 "step_index": step_index,
                 "type": anomaly_type,
-                "pattern": {"workflow_id": workflow_id, "step_index": step_index, "failure_type": anomaly_type},
-                "reasons": sorted({str(member.get("reason") or "") for member in members if member.get("reason")}),
+                "pattern": {
+                    "workflow_id": workflow_id,
+                    "step_index": step_index,
+                    "failure_type": anomaly_type,
+                },
+                "reasons": sorted(
+                    {str(member.get("reason") or "") for member in members if member.get("reason")}
+                ),
                 "run_ids": run_ids,
                 "observed_run_count": len(current_run_ids),
                 "recommended_operations": (related_plan or {}).get("operations", []),
                 "anomaly_ids": sorted(str(member.get("anomaly_id")) for member in members),
                 "latest_plan_id": (related_plan or {}).get("plan_id"),
                 "verified_by_run_id": verified_run_id,
-                "evidence_paths": sorted({path for member in members for path in member.get("evidence_paths", [])}),
-                "confidence": min(0.95, 0.55 + 0.05 * len(current_run_ids) + (0.2 if verified else 0.0)),
+                "evidence_paths": sorted(
+                    {path for member in members for path in member.get("evidence_paths", [])}
+                ),
+                "confidence": min(
+                    0.95, 0.55 + 0.05 * len(current_run_ids) + (0.2 if verified else 0.0)
+                ),
                 "tier": "primary" if weight >= _LESSON_PRIMARY_MIN_WEIGHT else "secondary",
                 "weight": weight,
                 "first_seen": first_seen,
@@ -618,7 +732,8 @@ class AnomalyManager:
                 "updated_at": now,
                 "verification_count": verification_count,
                 "repair_attempt_count": repair_attempt_count,
-                "regression_count": int(previous.get("regression_count") or 0) + (1 if regression else 0),
+                "regression_count": int(previous.get("regression_count") or 0)
+                + (1 if regression else 0),
             }
 
         for lesson in existing.values():
@@ -626,7 +741,10 @@ class AnomalyManager:
                 lesson.pop("expires_at", None)
                 lesson["status"] = _lesson_status(lesson.get("status") or "active")
                 lesson["last_seen"] = float(lesson.get("last_seen") or now)
-                if lesson["status"] in {"active", "verified"} and now - lesson["last_seen"] > 30 * 24 * 60 * 60:
+                if (
+                    lesson["status"] in {"active", "verified"}
+                    and now - lesson["last_seen"] > 30 * 24 * 60 * 60
+                ):
                     lesson["status"] = "dormant"
                 lesson["weight"] = _lesson_weight(
                     status=lesson["status"],
@@ -637,7 +755,9 @@ class AnomalyManager:
                     last_seen=lesson["last_seen"],
                     now=now,
                 )
-                lesson["tier"] = "secondary" if lesson["weight"] < _LESSON_PRIMARY_MIN_WEIGHT else "primary"
+                lesson["tier"] = (
+                    "secondary" if lesson["weight"] < _LESSON_PRIMARY_MIN_WEIGHT else "primary"
+                )
                 lesson["updated_at"] = now
 
         ordered = sorted(existing.values(), key=_lesson_sort_key)
@@ -676,7 +796,9 @@ class AnomalyManager:
     def _write_state(self, state: Dict[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.state_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
         temporary.replace(self.state_path)
 
     def _add_anomaly(
@@ -754,7 +876,9 @@ def _default_triage_runner(
         llm = load_llm(provider, model=model)
     else:
         config = ConfigLoader.load(config_path)
-        profile = config.llm_profiles.get("fast_agent") or next(iter(config.llm_profiles.values()), None)
+        profile = config.llm_profiles.get("fast_agent") or next(
+            iter(config.llm_profiles.values()), None
+        )
         if profile is None:
             raise AnomalyError("no LLM profile is configured")
         llm = load_llm(profile.provider, **profile.to_load_llm_kwargs())
@@ -772,7 +896,9 @@ def _default_triage_runner(
         import asyncio
 
         response = asyncio.run(response)
-    content = getattr(getattr(response, "message", None), "content", None) or getattr(response, "content", "")
+    content = getattr(getattr(response, "message", None), "content", None) or getattr(
+        response, "content", ""
+    )
     if not isinstance(content, str):
         raise AnomalyError("AI triage returned non-text content")
     return _parse_json_object(content)
@@ -803,7 +929,8 @@ def _static_triage(
                 item
                 for item in secondary_lessons
                 if item.get("tier") == "secondary"
-                and _optional_int(item.get("step_index")) == _optional_int(anomaly.get("step_index"))
+                and _optional_int(item.get("step_index"))
+                == _optional_int(anomaly.get("step_index"))
                 and item.get("recommended_operations")
             ),
             None,
@@ -816,7 +943,9 @@ def _static_triage(
             "needs_human": False,
             "operations": lesson["recommended_operations"],
             "source_lesson_ids": [lesson["lesson_id"]],
-            "lesson_disclosure": "secondary" if any(lesson.get("lesson_id") == item.get("lesson_id") for item in secondary_lessons) else "primary",
+            "lesson_disclosure": "secondary"
+            if any(lesson.get("lesson_id") == item.get("lesson_id") for item in secondary_lessons)
+            else "primary",
             "verification": "validate, explicitly replay, and confirm the earlier failure no longer recurs",
         }
     for candidate in proposal.get("candidate_actions", [])[:1]:
@@ -826,11 +955,20 @@ def _static_triage(
                 {
                     "op": "insert_action",
                     "step_index": failed_step,
-                    "action": {"action_type": "wait", "duration": min(float(candidate.get("duration", 0.5)), 5.0)},
+                    "action": {
+                        "action_type": "wait",
+                        "duration": min(float(candidate.get("duration", 0.5)), 5.0),
+                    },
                 }
             )
         elif action_type == "back":
-            operations.append({"op": "insert_action", "step_index": failed_step, "action": {"action_type": "back"}})
+            operations.append(
+                {
+                    "op": "insert_action",
+                    "step_index": failed_step,
+                    "action": {"action_type": "back"},
+                }
+            )
         elif action_type == "tap_selector" and isinstance(candidate.get("selector"), dict):
             operations.append(
                 {
@@ -857,8 +995,15 @@ def _triage_prompt(
 ) -> str:
     proposal = evidence.get("proposal", {})
     safe_context = {
-        "anomaly": _redact({key: anomaly.get(key) for key in ("type", "severity", "step_index", "reason")}),
-        "run_result": _redact({key: evidence.get("result", {}).get(key) for key in ("status", "failure_reason", "details")}),
+        "anomaly": _redact(
+            {key: anomaly.get(key) for key in ("type", "severity", "step_index", "reason")}
+        ),
+        "run_result": _redact(
+            {
+                key: evidence.get("result", {}).get(key)
+                for key in ("status", "failure_reason", "details")
+            }
+        ),
         "divergences": _redact(
             [
                 {key: event.get(key) for key in ("step_index", "reason", "score", "match_reason")}
@@ -866,7 +1011,9 @@ def _triage_prompt(
                 if event.get("event") == "divergence"
             ][-_MAX_PROMPT_ITEMS:]
         ),
-        "successful_recovery_actions": _redact(proposal.get("candidate_actions", [])[:_MAX_PROMPT_ITEMS]),
+        "successful_recovery_actions": _redact(
+            proposal.get("candidate_actions", [])[:_MAX_PROMPT_ITEMS]
+        ),
         "prior_lessons": _redact(lessons[:_MAX_PROMPT_ITEMS]),
         "secondary_lessons": _redact(secondary_lessons[:_MAX_PROMPT_ITEMS]),
     }
@@ -915,11 +1062,19 @@ def _validate_operations(operations: list[Any], anomaly: Dict[str, Any]) -> list
         elif kind == "replace_tap_with_selector":
             selector = _validate_selector(operation.get("selector"))
             validated.append(
-                {"op": kind, "step_index": step_index, "selector": selector, "evidence": operation.get("evidence")}
+                {
+                    "op": kind,
+                    "step_index": step_index,
+                    "selector": selector,
+                    "evidence": operation.get("evidence"),
+                }
             )
         else:
             check = operation.get("completion_check")
-            if not isinstance(check, dict) or check.get("type") not in {"package", "ui_selector_exists"}:
+            if not isinstance(check, dict) or check.get("type") not in {
+                "package",
+                "ui_selector_exists",
+            }:
                 raise AnomalyError("completion check must use package or ui_selector_exists")
             if check.get("type") == "package" and not isinstance(check.get("package"), str):
                 raise AnomalyError("package completion check requires package")
@@ -937,7 +1092,11 @@ def _validate_operations(operations: list[Any], anomaly: Dict[str, Any]) -> list
 
 
 def _validate_action(action: Any) -> Dict[str, Any]:
-    if not isinstance(action, dict) or action.get("action_type") not in {"wait", "back", "tap_selector"}:
+    if not isinstance(action, dict) or action.get("action_type") not in {
+        "wait",
+        "back",
+        "tap_selector",
+    }:
         raise AnomalyError("insert_action supports wait, back, or tap_selector")
     if action["action_type"] == "wait":
         duration = float(action.get("duration", 0.5))
@@ -953,7 +1112,9 @@ def _validate_selector(selector: Any) -> Dict[str, Any]:
     if not isinstance(selector, dict) or not selector:
         raise AnomalyError("selector must be a non-empty object")
     if set(selector) - _SAFE_SELECTOR_KEYS:
-        raise AnomalyError(f"unsupported selector keys: {sorted(set(selector) - _SAFE_SELECTOR_KEYS)}")
+        raise AnomalyError(
+            f"unsupported selector keys: {sorted(set(selector) - _SAFE_SELECTOR_KEYS)}"
+        )
     if any(not isinstance(value, (str, int, bool)) for value in selector.values()):
         raise AnomalyError("selector values must be strings, integers, or booleans")
     return dict(selector)
@@ -961,7 +1122,11 @@ def _validate_selector(selector: Any) -> Dict[str, Any]:
 
 def _failed_step_indices(run_dir: Path) -> set[int]:
     journal, _ = _read_jsonl_relaxed(run_dir / "journal.jsonl")
-    return {_optional_int(event.get("step_index")) or 0 for event in journal if event.get("event") == "divergence"}
+    return {
+        _optional_int(event.get("step_index")) or 0
+        for event in journal
+        if event.get("event") == "divergence"
+    }
 
 
 def _run_started_at(run_dir: Path) -> float:
@@ -971,7 +1136,13 @@ def _run_started_at(run_dir: Path) -> float:
 
 def _lesson_status(value: Any) -> str:
     status = str(value)
-    return "dormant" if status == "expired" else status if status in {"active", "verified", "dismissed", "dormant"} else "active"
+    return (
+        "dormant"
+        if status == "expired"
+        else status
+        if status in {"active", "verified", "dismissed", "dormant"}
+        else "active"
+    )
 
 
 def _lesson_recency_multiplier(last_seen: float, now: float) -> float:
@@ -997,7 +1168,9 @@ def _lesson_weight(
     evidence_score += 0.05 * min(verification_count, 3)
     evidence_score -= 0.12 * regression_count
     evidence_score -= 0.08 * repair_attempt_count
-    evidence_score += {"active": 0.1, "verified": 0.15, "dismissed": -0.2, "dormant": -0.15}.get(status, 0.0)
+    evidence_score += {"active": 0.1, "verified": 0.15, "dismissed": -0.2, "dormant": -0.15}.get(
+        status, 0.0
+    )
     return max(0.05, min(0.95, evidence_score * _lesson_recency_multiplier(last_seen, now)))
 
 
@@ -1007,7 +1180,9 @@ def _relevant_lessons(
     *,
     include_secondary: bool = False,
 ) -> list[Dict[str, Any]]:
-    anomaly = next((item for item in lessons.values() if anomaly_id in item.get("anomaly_ids", [])), None)
+    anomaly = next(
+        (item for item in lessons.values() if anomaly_id in item.get("anomaly_ids", [])), None
+    )
     if anomaly is None:
         return []
     relevant = [
@@ -1043,7 +1218,9 @@ def _relevant_lessons(
     ]
 
 
-def _repeated_failure_id(workflow_id: str, workflow_version: int, run_id: str, step_index: int) -> str:
+def _repeated_failure_id(
+    workflow_id: str, workflow_version: int, run_id: str, step_index: int
+) -> str:
     identity = f"{workflow_id}|{workflow_version}|{run_id}|{step_index}|REPEATED_FAILURE"
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
 
@@ -1133,12 +1310,22 @@ def _redact(value: Any) -> Any:
 
 
 def _anomaly_sort_key(anomaly: Dict[str, Any]) -> tuple[Any, ...]:
-    severity_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}.get(str(anomaly.get("severity")), 4)
-    return severity_rank, str(anomaly.get("workflow_id")), _optional_int(anomaly.get("workflow_version")) or 0, str(anomaly.get("run_id")), str(anomaly.get("anomaly_id"))
+    severity_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}.get(
+        str(anomaly.get("severity")), 4
+    )
+    return (
+        severity_rank,
+        str(anomaly.get("workflow_id")),
+        _optional_int(anomaly.get("workflow_version")) or 0,
+        str(anomaly.get("run_id")),
+        str(anomaly.get("anomaly_id")),
+    )
 
 
 def _lesson_sort_key(lesson: Dict[str, Any]) -> tuple[Any, ...]:
-    status_rank = {"active": 0, "verified": 1, "dismissed": 2, "dormant": 3}.get(_lesson_status(lesson.get("status")), 4)
+    status_rank = {"active": 0, "verified": 1, "dismissed": 2, "dormant": 3}.get(
+        _lesson_status(lesson.get("status")), 4
+    )
     return (
         status_rank,
         -float(lesson.get("weight") or 0),
@@ -1150,7 +1337,12 @@ def _lesson_sort_key(lesson: Dict[str, Any]) -> tuple[Any, ...]:
 
 
 def _summary_markdown(anomalies: list[Dict[str, Any]]) -> str:
-    lines = ["# Workflow anomaly scan", "", "| severity | workflow | version | run | step | type | status | reason |", "|---|---|---|---|---|---|---|---|"]
+    lines = [
+        "# Workflow anomaly scan",
+        "",
+        "| severity | workflow | version | run | step | type | status | reason |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
     for anomaly in anomalies:
         lines.append(
             "| {severity} | {workflow} | {version} | `{run}` | {step} | {type} | {status} | {reason} |".format(
@@ -1164,5 +1356,10 @@ def _summary_markdown(anomalies: list[Dict[str, Any]]) -> str:
                 reason=str(anomaly.get("reason", "")).replace("|", "\\|"),
             )
         )
-    lines.extend(["", "Review evidence locally with `mobilerun workflow report <workflow-id> [--run-id <run-id>]`."])
+    lines.extend(
+        [
+            "",
+            "Review evidence locally with `mobilerun workflow report <workflow-id> [--run-id <run-id>]`.",
+        ]
+    )
     return "\n".join(lines) + "\n"

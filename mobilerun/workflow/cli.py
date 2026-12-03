@@ -11,9 +11,11 @@ from typing import Optional
 import click
 import yaml
 
+from mobilerun.capabilities import CAPABILITY_NAMES
 from mobilerun.workflow.anomalies import AnomalyManager
 from mobilerun.workflow.audit_report import collect_audit_rows, generate_audit_report
 from mobilerun.workflow.registry import WorkflowRegistry
+from mobilerun.workflow.run_paths import BROKER_WORKFLOW_ID, INSPECTION_TZ
 
 
 @click.group()
@@ -29,7 +31,11 @@ def workflow_cli(ctx: click.Context, root: str):
 @click.argument("source", type=click.Path(exists=True, path_type=Path))
 @click.option("--id", "workflow_id", required=True)
 @click.option("--name", default=None)
-@click.option("--parameter", "parameter_specs", multiple=True, help="Parameter name or name=default.")
+@click.option("--capability", "capabilities", multiple=True, type=click.Choice(CAPABILITY_NAMES),
+              help="Enable a registered capability in the draft workflow.")
+@click.option(
+    "--parameter", "parameter_specs", multiple=True, help="Parameter name or name=default."
+)
 @click.pass_context
 def import_workflow(
     ctx,
@@ -37,6 +43,7 @@ def import_workflow(
     workflow_id: str,
     name: Optional[str],
     parameter_specs: tuple[str, ...],
+    capabilities: tuple[str, ...],
 ):
     """Import a native macro as a reviewable draft workflow."""
     parameters = {}
@@ -46,9 +53,13 @@ def import_workflow(
             parameters[key] = {"default": default}
         else:
             parameters[spec] = {"required": True}
-    metadata = ctx.obj["registry"].import_macro(
-        source, workflow_id=workflow_id, name=name, parameters=parameters
-    )
+    try:
+        metadata = ctx.obj["registry"].import_macro(
+            source, workflow_id=workflow_id, name=name, parameters=parameters,
+            capabilities=list(capabilities) if capabilities else None,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(metadata, ensure_ascii=False, indent=2))
 
 
@@ -65,7 +76,9 @@ def list_workflows(ctx):
 @click.pass_context
 def inspect_workflow(ctx, workflow_id: str, version: Optional[int]):
     """Inspect workflow metadata and its native macro path."""
-    click.echo(json.dumps(ctx.obj["registry"].inspect(workflow_id, version), ensure_ascii=False, indent=2))
+    click.echo(
+        json.dumps(ctx.obj["registry"].inspect(workflow_id, version), ensure_ascii=False, indent=2)
+    )
 
 
 @workflow_cli.command("validate")
@@ -148,7 +161,9 @@ def run_workflow(
                 }
             )
             result_path = Path(result.details["run_dir"]) / "result.json"
-            result_path.write_text(json.dumps(result.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            result_path.write_text(
+                json.dumps(result.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
         except Exception as exc:
             result.details["lesson_refresh_error"] = str(exc)
     click.echo(json.dumps(result.as_dict(), ensure_ascii=False, indent=2))
@@ -157,35 +172,68 @@ def run_workflow(
 
 
 @workflow_cli.command("broker-run")
-@click.option("--workflow", "workflow_id", default="broker-daily-inspection", show_default=True)
+@click.option("--workflow", "workflow_id", default=BROKER_WORKFLOW_ID, show_default=True)
 @click.option("--broker", "broker_id", required=True, help="Local broker profile id.")
-@click.option("--profile", "profile_path", type=click.Path(exists=True, path_type=Path), default="config/broker_profiles.yaml", show_default=True)
+@click.option(
+    "--profile",
+    "profile_path",
+    type=click.Path(exists=True, path_type=Path),
+    default="config/broker_profiles.yaml",
+    show_default=True,
+)
 @click.option("--version", type=int, default=None)
 @click.option("--device", required=True)
-@click.option("--on-divergence", type=click.Choice(["stop", "recover"]), default="stop", show_default=True)
+@click.option(
+    "--on-divergence", type=click.Choice(["stop", "recover"]), default="stop", show_default=True
+)
 @click.option("--allow-draft", is_flag=True)
-@click.option("--confirm-side-effect", is_flag=True, help="Acknowledge that this run may submit and cancel one order.")
+@click.option(
+    "--confirm-side-effect",
+    is_flag=True,
+    help="Acknowledge that this run may submit and cancel one order.",
+)
 @click.option("--config", "config_path", default=None)
+@click.option("--run-id", help="Use the run directory reserved by the inspection preflight.")
 @click.pass_context
-def broker_run(ctx, workflow_id, broker_id, profile_path, version, device, on_divergence, allow_draft, confirm_side_effect, config_path):
+def broker_run(
+    ctx,
+    workflow_id,
+    broker_id,
+    profile_path,
+    version,
+    device,
+    on_divergence,
+    allow_draft,
+    confirm_side_effect,
+    config_path,
+    run_id,
+):
     """Run the generic inspection workflow with a local broker profile."""
     if not confirm_side_effect:
-        raise click.ClickException("This inspection submits one order and cancels it; repeat with --confirm-side-effect.")
+        raise click.ClickException(
+            "This inspection submits one order and cancels it; repeat with --confirm-side-effect."
+        )
     profiles = yaml.safe_load(profile_path.read_text(encoding="utf-8")) or {}
     profile = (profiles.get("brokers") or {}).get(broker_id)
     if not isinstance(profile, dict):
         raise click.ClickException(f"broker profile not found: {broker_id}")
     params = dict(profile)
     params["broker_id"] = broker_id
-    result = asyncio.run(ctx.obj["registry"].run(
-        workflow_id,
-        version=version,
-        device_serial=device,
-        params=params,
-        on_divergence=on_divergence,
-        allow_draft=allow_draft,
-        config_path=config_path,
-    ))
+    try:
+        result = asyncio.run(
+            ctx.obj["registry"].run(
+                workflow_id,
+                version=version,
+                device_serial=device,
+                params=params,
+                on_divergence=on_divergence,
+                allow_draft=allow_draft,
+                config_path=config_path,
+                run_id=run_id,
+            )
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     if result.details.get("run_id"):
         run_id = result.details["run_id"]
         summary_path = Path(result.details["run_dir"]) / "audit-summary.html"
@@ -195,7 +243,9 @@ def broker_run(ctx, workflow_id, broker_id, profile_path, version, device, on_di
         result.details["audit_summary_json"] = str(summary_path.with_suffix(".json"))
         image_path = summary_path.with_suffix(".png")
         result.details["audit_summary_png"] = str(image_path) if image_path.exists() else None
-        Path(result.details["run_dir"], "result.json").write_text(json.dumps(result.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        Path(result.details["run_dir"], "result.json").write_text(
+            json.dumps(result.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
     click.echo(json.dumps(result.as_dict(), ensure_ascii=False, indent=2))
     if not result.success:
         raise click.exceptions.Exit(1)
@@ -221,9 +271,25 @@ def report_workflow(ctx, workflow_id: str, run_id: Optional[str], output: Option
 
 
 @workflow_cli.command("audit-report")
-@click.option("--workflow", "workflow_ids", multiple=True, required=True, help="Workflow ID; latest run is used unless --run is supplied.")
-@click.option("--run", "run_refs", multiple=True, help="Specific run as workflow-id:run-id; repeat for multiple brokers.")
-@click.option("--output", type=click.Path(), default=None, help="Report path; defaults to the workflow's dated reports directory.")
+@click.option(
+    "--workflow",
+    "workflow_ids",
+    multiple=True,
+    required=True,
+    help="Workflow ID; latest run is used unless --run is supplied.",
+)
+@click.option(
+    "--run",
+    "run_refs",
+    multiple=True,
+    help="Specific run as workflow-id:run-id; repeat for multiple brokers.",
+)
+@click.option(
+    "--output",
+    type=click.Path(),
+    default=None,
+    help="Report path; defaults to the workflow's dated reports directory.",
+)
 @click.pass_context
 def audit_report(ctx, workflow_ids, run_refs, output):
     """Generate a compact multi-broker inspection summary."""
@@ -237,20 +303,37 @@ def audit_report(ctx, workflow_ids, run_refs, output):
         refs = [(workflow_id, None) for workflow_id in workflow_ids]
     rows = collect_audit_rows(ctx.obj["registry"].root, refs)
     if output is None:
-        workflow_dir = ctx.obj["registry"].root / workflow_ids[0] / "reports"
-        workflow_dir.mkdir(parents=True, exist_ok=True)
-        stem = datetime.now().strftime("%Y-%m-%d")
-        output_path = workflow_dir / f"{stem}.html"
-        suffix = 2
-        while any(output_path.with_suffix(suffix).exists() for suffix in (".html", ".json", ".png")):
-            output_path = workflow_dir / f"{stem}_{suffix:02d}.html"
-            suffix += 1
+        reports_dir = ctx.obj["registry"].root / workflow_ids[0] / "reports"
+        is_broker = workflow_ids[0] == BROKER_WORKFLOW_ID
+        day = datetime.now(tz=INSPECTION_TZ if is_broker else None).date().isoformat()
+        output_dir = reports_dir / day if is_broker else reports_dir
+        # Older exports in the flat directory still count toward the daily suffix.
+        lookup_dirs = (output_dir, reports_dir) if is_broker else (output_dir,)
+        stem = day
+        number = 2
+        while any(
+            (directory / f"{stem}{extension}").exists()
+            for directory in lookup_dirs
+            for extension in (".html", ".json", ".png")
+        ):
+            stem = f"{day}_{number:02d}"
+            number += 1
+        output_path = output_dir / f"{stem}.html"
         output = str(output_path)
     report = generate_audit_report(rows, output)
     image_path = report.with_suffix(".png")
-    click.echo(json.dumps({"report": str(report), "json": str(report.with_suffix('.json')),
-                           "png": str(image_path) if image_path.exists() else None,
-                           "rows": rows}, ensure_ascii=False, indent=2))
+    click.echo(
+        json.dumps(
+            {
+                "report": str(report),
+                "json": str(report.with_suffix(".json")),
+                "png": str(image_path) if image_path.exists() else None,
+                "rows": rows,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 @workflow_cli.command("scan")
@@ -258,16 +341,41 @@ def audit_report(ctx, workflow_ids, run_refs, output):
 @click.option("--version", type=int, default=None, help="Limit the scan to one workflow version.")
 @click.option("--run-id", default=None, help="Limit the scan to one run.")
 @click.option("--since", default=None, help="Only scan runs started at or after an ISO timestamp.")
-@click.option("--status", type=click.Choice(["open", "triaged", "repair_planned", "repair_activated", "repaired", "dismissed", "false_positive"]), default=None, help="When listing, show only this status.")
-@click.option("--list-only", is_flag=True, help="Show the persisted anomaly index without scanning again.")
-@click.option("--set-status", "status_updates", multiple=True, help="Set anomaly status as anomaly-id=status.")
+@click.option(
+    "--status",
+    type=click.Choice(
+        [
+            "open",
+            "triaged",
+            "repair_planned",
+            "repair_activated",
+            "repaired",
+            "dismissed",
+            "false_positive",
+        ]
+    ),
+    default=None,
+    help="When listing, show only this status.",
+)
+@click.option(
+    "--list-only", is_flag=True, help="Show the persisted anomaly index without scanning again."
+)
+@click.option(
+    "--set-status", "status_updates", multiple=True, help="Set anomaly status as anomaly-id=status."
+)
 @click.pass_context
 def scan_workflow(ctx, workflow_id, version, run_id, since, status, list_only, status_updates):
     """Scan local workflow run evidence for anomalies."""
     manager = AnomalyManager(ctx.obj["registry"].root)
     if list_only:
         anomalies = manager.list_anomalies(status)
-        click.echo(json.dumps({"anomaly_count": len(anomalies), "anomalies": anomalies}, ensure_ascii=False, indent=2))
+        click.echo(
+            json.dumps(
+                {"anomaly_count": len(anomalies), "anomalies": anomalies},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return
     result = manager.scan(
         workflow_id=workflow_id,
@@ -284,11 +392,24 @@ def scan_workflow(ctx, workflow_id, version, run_id, since, status, list_only, s
 @click.option("--ai", is_flag=True, help="Run AI triage; static evidence triage is used otherwise.")
 @click.option("--provider", default=None, help="Explicit AI provider; requires --model.")
 @click.option("--model", default=None, help="Explicit AI model; requires --provider.")
-@click.option("--config", "config_path", default=None, help="Configuration used when loading the default AI profile.")
-@click.option("--with-screenshots", is_flag=True, help="Send one locally referenced screenshot to the AI triage model.")
-@click.option("--create-draft", is_flag=True, help="Apply the reviewed plan to a new draft version.")
+@click.option(
+    "--config",
+    "config_path",
+    default=None,
+    help="Configuration used when loading the default AI profile.",
+)
+@click.option(
+    "--with-screenshots",
+    is_flag=True,
+    help="Send one locally referenced screenshot to the AI triage model.",
+)
+@click.option(
+    "--create-draft", is_flag=True, help="Apply the reviewed plan to a new draft version."
+)
 @click.pass_context
-def repair_workflow(ctx, anomaly_id, ai, provider, model, config_path, with_screenshots, create_draft):
+def repair_workflow(
+    ctx, anomaly_id, ai, provider, model, config_path, with_screenshots, create_draft
+):
     """Triage an anomaly and optionally create a reviewable repair draft."""
     manager = AnomalyManager(ctx.obj["registry"].root)
     plan = manager.repair(
@@ -302,7 +423,9 @@ def repair_workflow(ctx, anomaly_id, ai, provider, model, config_path, with_scre
     response: dict = {"plan": plan}
     if create_draft:
         if plan["status"] != "pending_review":
-            raise click.ClickException("a pending_review repair plan is required before creating a draft")
+            raise click.ClickException(
+                "a pending_review repair plan is required before creating a draft"
+            )
         applied = manager.apply_plan(plan["plan_id"], ctx.obj["registry"])
         response = applied
     click.echo(json.dumps(response, ensure_ascii=False, indent=2))

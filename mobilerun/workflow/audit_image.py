@@ -80,7 +80,7 @@ def generate_audit_image(
     summary: dict[str, Any],
     completed_at: float | None = None,
 ) -> Path:
-    """Write the summary table and all notes as a single lossless PNG."""
+    """Write the summary table and business notes as a single lossless PNG."""
     width, margin = 1440, 32
     body, header, title, note_font = _font(28), _font(26, True), _font(48, True), _font(24)
     heading = _font(32, True)
@@ -100,13 +100,18 @@ def generate_audit_image(
     table_bottom = table_top + 72 + sum(height for _, _, height in layouts)
     if not rows:
         table_bottom += 72
-    notes = [f"{row['broker']}：{note}" for row in rows for note in row.get("notes", [])]
+    notes = [
+        f"{row['broker']}：{note}"
+        for row in rows
+        for note in row.get("notes", [])
+        if not note.startswith("运行状态：")
+    ]
     note_lines = [
         _wrap(note, note_font, width - 2 * margin - 30) for note in (notes or ["无异常记录"])
     ]
     note_top = table_bottom + 40
-    completed_line = f"巡检完成 {_completion_text(completed_at)}"
-    title_line = f"券商巡检汇总 · {completed_line}"
+    completed_line = _completion_text(completed_at)
+    title_line = f"移动端巡检 {completed_line}"
     height = note_top + 58 + sum(len(lines) * 36 + 14 for lines in note_lines) + margin
     picture = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(picture)
@@ -142,7 +147,7 @@ def generate_audit_image(
     # The description contains only visible content, making the image searchable
     # without embedding device identifiers, local paths or screenshot evidence.
     description = [
-        "券商巡检汇总",
+        "移动端巡检",
         summary_text,
         completed_line,
         " | ".join(label for _, label, _ in _COLUMNS),

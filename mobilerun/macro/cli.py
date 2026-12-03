@@ -15,6 +15,7 @@ from mobilerun.agent.utils.android_device import (
     resolve_android_serial,
 )
 from mobilerun.agent.utils.trajectory import Trajectory
+from mobilerun.capabilities import CAPABILITY_NAMES, resolve_capabilities
 from mobilerun.config_manager.path_resolver import PathResolver
 from mobilerun.macro.replay import MacroPlayer
 
@@ -93,6 +94,8 @@ def macro_cli():
     "--provider", default=None, help="LLM provider override for agent handoff."
 )
 @click.option("--model", default=None, help="LLM model override for agent handoff.")
+@click.option("--capability", "capabilities", multiple=True, type=click.Choice(CAPABILITY_NAMES),
+              help="Enable a registered capability for standalone Macro replay.")
 def replay(
     path: str,
     device: Optional[str],
@@ -107,6 +110,7 @@ def replay(
     config_path: Optional[str],
     provider: Optional[str],
     model: Optional[str],
+    capabilities: tuple[str, ...],
 ):
     """Replay a macro from a file or trajectory folder."""
     logger = configure_logging(debug)
@@ -151,6 +155,7 @@ def replay(
             config_path,
             provider,
             model,
+            capabilities,
         )
     )
 
@@ -170,6 +175,7 @@ async def _replay_with_device(
     config_path: Optional[str],
     provider: Optional[str],
     model: Optional[str],
+    capabilities: tuple[str, ...] = (),
 ):
     device = await get_device()
     await _replay_async(
@@ -186,6 +192,7 @@ async def _replay_with_device(
         config_path,
         provider,
         model,
+        capabilities,
     )
 
 
@@ -203,37 +210,29 @@ async def _replay_async(
     config_path: Optional[str],
     provider: Optional[str],
     model: Optional[str],
+    capabilities: tuple[str, ...] = (),
 ):
     """Async function to handle macro replay."""
     try:
         # Resolve path (checks working dir, then package dir)
         resolved_path = PathResolver.resolve(path, must_exist=True)
 
+        player = MacroPlayer(
+            device_serial=device,
+            delay_between_actions=delay,
+            on_mismatch=on_mismatch,
+            state_timeout=state_timeout,
+            state_threshold=state_threshold,
+            config_path=config_path,
+            provider=provider,
+            model=model,
+            action_set=resolve_capabilities(capabilities),
+        )
         if resolved_path.is_file():
             logger.info(f"📄 Loading macro from file: {resolved_path}")
-            player = MacroPlayer(
-                device_serial=device,
-                delay_between_actions=delay,
-                on_mismatch=on_mismatch,
-                state_timeout=state_timeout,
-                state_threshold=state_threshold,
-                config_path=config_path,
-                provider=provider,
-                model=model,
-            )
             macro_data = player.load_macro_from_file(str(resolved_path))
         elif resolved_path.is_dir():
             logger.info(f"📁 Loading macro from folder: {resolved_path}")
-            player = MacroPlayer(
-                device_serial=device,
-                delay_between_actions=delay,
-                on_mismatch=on_mismatch,
-                state_timeout=state_timeout,
-                state_threshold=state_threshold,
-                config_path=config_path,
-                provider=provider,
-                model=model,
-            )
             macro_data = player.load_macro_from_folder(str(resolved_path))
         else:
             logger.error(f"❌ Invalid path: {resolved_path}")

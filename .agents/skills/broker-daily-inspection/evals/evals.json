@@ -10,7 +10,7 @@
     {
       "id": 2,
       "prompt": "运行今天的 broker daily inspection，使用指定设备，生成包含连通性、KSGT、资金、下单、撤单和结论的汇总报告。",
-      "expected_output": "Runs preflight, asks for/uses explicit side-effect confirmation, executes the profile workflow once, and provides dated evidence and summary paths.",
+      "expected_output": "Starts a run-local console.log at preflight and reports its path, waits for explicit side-effect confirmation, executes the profile workflow once using the same run directory and live log, and provides dated evidence and summary paths.",
       "files": []
     },
     {

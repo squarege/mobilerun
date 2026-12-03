@@ -75,7 +75,7 @@ def test_replay_logs_step_progress(tmp_path, caplog):
 
 
 def test_describe_action_hides_secret_values():
-    described = MacroPlayer._describe_action(
+    described = MacroPlayer()._describe_action(
         {"action_type": "type_secret", "secret_id": "trade_pw", "text": "1-secret"}
     )
     assert described == "type_secret trade_pw"
@@ -86,6 +86,7 @@ def test_recovery_logs_attempt_and_outcome(tmp_path, caplog):
     player = _player(tmp_path)
 
     async def runner(**context):
+        assert "AI recovery attempt 1/1 on step 3" in caplog.text
         return RecoveryOutcome.recovered_to_same_step(
             reason="closed overlay", agent_actions=1, llm_calls=1, actions=[]
         )
@@ -103,3 +104,24 @@ def test_recovery_logs_attempt_and_outcome(tmp_path, caplog):
     messages = [record.getMessage() for record in caplog.records]
     assert any("🤖 AI recovery attempt 1/1 on step 3" in message for message in messages)
     assert any("🤖 Recovery RECOVERED" in message for message in messages)
+
+
+def test_recovery_logs_request_before_waiting_for_model(tmp_path, caplog):
+    from mobilerun.macro.recovery_agent import ScopedRecoveryAgent
+
+    player = _player(tmp_path)
+    agent = ScopedRecoveryAgent(player)
+
+    async def chat(**kwargs):
+        assert "recovery LLM request #1 on step 3: waiting for response" in caplog.text
+        assert "recovery LLM decision #1" not in caplog.text
+        return SimpleNamespace(message=SimpleNamespace(content='{"action":"done"}'))
+
+    agent.llm = SimpleNamespace(achat=chat)
+    name = "mobilerun.macro.recovery_agent"
+    with _capture(caplog, name), caplog.at_level(logging.INFO, logger=name):
+        outcome = asyncio.run(agent(failed_step_index=2, recovery_budget={"max_actions": 1}))
+
+    assert outcome.recovered, outcome.reason
+    decision = next(r.getMessage() for r in caplog.records if "recovery LLM decision #1" in r.getMessage())
+    assert "after " in decision and "s:" in decision

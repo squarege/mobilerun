@@ -15,7 +15,9 @@ STRICT_STATUS = "MACRO_SUCCESS"
 
 def load_results(root: Path) -> list[tuple[str, dict]]:
     rows = []
-    for path in sorted(root.glob("runs/*/result.json")):
+    runs = root / "runs"
+    paths = [*runs.glob("*/result.json"), *runs.glob("????-??-??/*/result.json")]
+    for path in sorted(paths, key=lambda path: path.parent.name):
         try:
             rows.append((path.parent.name, json.loads(path.read_text(encoding="utf-8"))))
         except (OSError, json.JSONDecodeError) as exc:

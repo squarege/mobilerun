@@ -2,6 +2,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+from mobilerun.capabilities import resolve_capabilities
 from mobilerun.macro.contracts import RecoveryOutcome
 from mobilerun.macro.recovery_agent import ScopedRecoveryAgent
 from mobilerun.macro.replay import MacroPlayer
@@ -179,10 +180,10 @@ def test_scoped_recovery_agent_backs_out_of_account_overlay_without_llm():
             self.buttons.append(button)
 
     driver = BackDriver()
-    player = MacroPlayer(delay_between_actions=0)
+    player = MacroPlayer(delay_between_actions=0, action_set=resolve_capabilities(["broker_inspection"]))
     player.driver = driver
     agent = ScopedRecoveryAgent(player)
-    state = {"nodes": [{"text": "在线开户", "class": "TextView"}, {"text": "已有交易账户？直接登录", "class": "TextView"}]}
+    state = {"phone_state": {"package": "com.hexin.plat.android"}, "nodes": [{"text": "在线开户", "class": "TextView"}, {"text": "已有交易账户？直接登录", "class": "TextView"}]}
 
     outcome = asyncio.run(
         agent(
@@ -200,10 +201,11 @@ def test_scoped_recovery_agent_backs_out_of_account_overlay_without_llm():
 
 def test_scoped_recovery_agent_closes_a_known_overlay_without_llm():
     driver = FakeDriver([_raw_state()])
-    player = MacroPlayer(delay_between_actions=0)
+    player = MacroPlayer(delay_between_actions=0, action_set=resolve_capabilities(["broker_inspection"]))
     player.driver = driver
     agent = ScopedRecoveryAgent(player)
     state = {
+        "phone_state": {"package": "com.hexin.plat.android"},
         "screen": {"width": 1080, "height": 2400},
         "nodes": [
             {"resource_id": "pop-layer-ad", "class": "View", "bounds": {"left": 100, "top": 500, "right": 900, "bottom": 1700}},
@@ -363,3 +365,59 @@ def test_normal_replay_reports_zero_llm_calls_and_does_not_load_model(monkeypatc
 
     assert result.status == "MACRO_SUCCESS"
     assert result.llm_calls == 0
+
+
+def test_parse_payload_accepts_fenced_json():
+    content = '```json\n{"reason":"r","action":"wait","seconds":1}\n```'
+    payload = ScopedRecoveryAgent._parse_payload(content)
+    assert payload["action"] == "wait"
+
+
+def test_parse_payload_accepts_bare_json_object():
+    payload = ScopedRecoveryAgent._parse_payload('{"reason":"r","action":"done"}')
+    assert payload["action"] == "done"
+
+
+def test_parse_payload_extracts_json_prefixed_by_prose():
+    # Regression: 2026-11-19 bohai recovery died at the final login tap
+    # because the model prefixed the JSON with prose and no fence.
+    content = (
+        "The secret has been entered into the password field. Now tap the 登录 button"
+        " to complete broker login.\n\n"
+        '{"reason":"Trade password entered; tap 登录 (weituo_btn_login).",'
+        '"action":"tap_selector",'
+        '"selector":{"resource_id":"com.example:id/weituo_btn_login","text":"登录"}}'
+    )
+    payload = ScopedRecoveryAgent._parse_payload(content)
+    assert payload["action"] == "tap_selector"
+    assert payload["selector"]["text"] == "登录"
+
+
+def test_parse_payload_extracts_json_with_trailing_prose():
+    content = 'Here is the action: {"action":"done"} hope that helps!'
+    payload = ScopedRecoveryAgent._parse_payload(content)
+    assert payload["action"] == "done"
+
+
+def test_parse_payload_ignores_braces_inside_strings():
+    content = (
+        'Note: the selector text may look like "{placeholder}".\n'
+        '{"reason":"brace in string","action":"tap","x":1,"y":2}'
+    )
+    payload = ScopedRecoveryAgent._parse_payload(content)
+    assert payload["action"] == "tap"
+    assert payload["x"] == 1
+
+
+def test_parse_payload_still_rejects_content_without_json():
+    import pytest
+
+    with pytest.raises(ValueError):
+        ScopedRecoveryAgent._parse_payload("no json here at all")
+
+
+def test_parse_payload_rejects_non_object_json():
+    import pytest
+
+    with pytest.raises(ValueError):
+        ScopedRecoveryAgent._parse_payload("[1, 2, 3]")

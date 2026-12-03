@@ -384,13 +384,6 @@ def test_recovery_timeout_preserves_started_action_and_counters(tmp_path):
     )
 
 
-def test_recovery_has_all_replay_device_and_business_operations():
-    from mobilerun.macro.recovery_agent import RECOVERY_ACTIONS
-    from mobilerun.workflow.registry import _ALLOWED_ACTIONS
-
-    assert _ALLOWED_ACTIONS <= RECOVERY_ACTIONS.keys()
-
-
 def test_model_gets_feedback_when_done_does_not_match_ui(tmp_path):
     before = state("search")
     instance = player(tmp_path, state("popup"))

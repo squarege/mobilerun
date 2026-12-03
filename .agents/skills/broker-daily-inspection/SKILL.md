@@ -21,14 +21,15 @@ Use the repository runtime from the repository root:
 uv run mobilerun ...
 ```
 
-Always pass an explicit device serial. Run `uv run mobilerun doctor` first and require ADB, Portal/TCP, accessibility, state, screenshot, and keyboard checks to be usable. If state observation falls back to UiAutomator when reliable Portal state is required, classify the run as an infrastructure/observation failure and stop.
+Always pass an explicit device serial. For an inspection, use the logged preflight and run commands below; report the exact `console.log` path as soon as preflight prints it.
 
 ## Safety boundary
 
 A complete inspection submits one order and then cancels it. Treat the submission as a single side effect:
 
 - Never run the full path without explicit confirmation immediately before execution.
-- Use `--on-divergence stop` and keep side-effect retry disabled.
+- Default to `--on-divergence recover` so safe action failures (session navigation, broker selection, status observation) receive one bounded AI recovery attempt, and keep side-effect retry disabled (`allow_side_effect_retry` stays false).
+- High-risk order and cancellation actions never receive AI recovery or retry; they stop as `UNKNOWN_OUTCOME` until the account is checked.
 - Never retry after an unknown outcome. Inspect the account and order page first.
 - Do not use a fallback Agent to continue after a blocked order or cancellation.
 - Before a real run, confirm the target app, broker profile, device, stock code, quantity, and expected cleanup.
@@ -62,30 +63,27 @@ The profile is the only broker-specific input for the normal path. If the broker
 
 ## Read-only preflight
 
-Before a real inspection, run:
+Before a real inspection, run from the repository root:
 
 ```bash
-adb devices
-uv run mobilerun doctor
-uv run mobilerun workflow validate broker-daily-inspection --version <N>
-uv run mobilerun workflow inspect broker-daily-inspection --version <N>
+bash scripts/broker_inspection.sh preflight broker-daily-inspection <version> <serial>
 ```
 
-Use a read-only preflight to verify the profile and current session when possible. A preflight may select a broker and inspect the holdings page, but it must stop before the order form submission. Record its result locally; do not treat it as a complete inspection.
+The script prints a new run directory under `workflows/broker-daily-inspection/runs/YYYY-MM-DD/<run-id>/` and streams `adb devices`, `doctor`, `workflow validate`, and `workflow inspect` to its `console.log`. Keep the printed run directory for the next command. Open the log in a viewer with follow mode, or use `tail -F` on that exact file. Keep the log local; it can contain device and business details.
+
+Review the actual doctor results, not just its process exit code. Require usable ADB, Portal/TCP, accessibility, state, screenshot, and keyboard checks. If state falls back to UiAutomator when reliable Portal state is required, classify it as an infrastructure/observation failure and stop. Verify the profile and current session read-only when possible; stop before submission and do not treat preflight as a complete inspection.
 
 ## Complete inspection
 
-Use the profile entry point. It loads the profile, injects parameters, requires a side-effect acknowledgement, and writes the run evidence and per-run audit summary:
+Only after preflight passes and the user explicitly confirms the side effect, use the same printed run directory:
 
 ```bash
-uv run mobilerun workflow broker-run \
-  --workflow broker-daily-inspection \
-  --broker <profile_id> \
-  --version <active_version> \
-  --device <serial> \
-  --confirm-side-effect \
-  --on-divergence stop
+bash scripts/broker_inspection.sh run '<run-dir>' <profile_id> --confirm-side-effect
 ```
+
+This calls `workflow broker-run` with the preflight version and device, appends to the same `console.log`, and saves the workflow evidence and per-run audit summary alongside it. Do not pick a directory by modification time or reuse a directory after an attempted run.
+
+`recover` is the default divergence mode. High-risk order/cancel failures still stop as `UNKNOWN_OUTCOME`; only safe actions are recoverable.
 
 The workflow should perform these checks in order:
 
@@ -133,14 +131,7 @@ uv run mobilerun workflow audit-report \
   --run broker-daily-inspection:<run_id>
 ```
 
-Without `--output`, the report is stored under:
-
-```text
-workflows/broker-daily-inspection/reports/YYYY-MM-DD.html
-workflows/broker-daily-inspection/reports/YYYY-MM-DD.json
-```
-
-Repeated reports on the same date receive `_02`, `_03`, and later suffixes. Report these columns:
+Without `--output`, the report is stored under `workflows/broker-daily-inspection/reports/YYYY-MM-DD/` as `YYYY-MM-DD.html`, `YYYY-MM-DD.json`, and `YYYY-MM-DD.png` (when image export succeeds). Both run and report folders use UTC+8. Pass only the original run ID, not the date folder, in `--run`. Repeated reports on the same date receive `_02`, `_03`, and later suffixes. Report these columns:
 
 - broker
 - connectivity
@@ -204,6 +195,6 @@ Plan: broker/profile, device, workflow version, side-effect boundary
 Preflight: doctor, validation, Portal/state result
 Execution: status, steps, LLM calls, recovery attempts
 Inspection: connectivity, route, funds, order, cancel, conclusion
-Evidence: run directory, timeline report, dated summary report
+Evidence: run directory, console.log, timeline report, dated summary report
 Next step: activation, scheduling, profile repair, or blocked reason
 ```

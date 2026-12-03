@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 import pytest
 from click.testing import CliRunner
@@ -46,7 +47,12 @@ def test_audit_report_exports_png_with_summary_and_notes_only(tmp_path, report_f
         "order": "通过",
         "cancel": "通过",
         "conclusion": "警告",
-        "notes": ["资金差值=-39.00；" + "备注需要完整保留。" * 80],
+        "notes": [
+            "资金差值=-39.00；" + "备注需要完整保留。" * 80,
+            "运行状态：RECOVERED_AND_RESUMED",
+            "运行状态：UNKNOWN_OUTCOME",
+            "副作用结果：未知，已执行高风险动作但未完成后续核验",
+        ],
         "run_dir": str(tmp_path),
         "run_id": "private-run-marker",
         "evidence": {
@@ -62,10 +68,15 @@ def test_audit_report_exports_png_with_summary_and_notes_only(tmp_path, report_f
         assert picture.width == 1440
         assert picture.height > 500
         text = picture.info["Description"]
-    assert "券商巡检汇总" in text and "备注" in text
+    assert "移动端巡检" in text and "备注" in text
     assert "通过 0 / 警告 1 / 失败 0 / 未知 0" in text
-    assert "巡检完成" in text and "UTC+8" in text
+    assert "巡检完成" not in text and "UTC+8" in text
     assert row["notes"][0] in text
+    assert row["notes"][3] in text
+    assert "运行状态" not in text
+    assert "RECOVERED_AND_RESUMED" not in text
+    assert "UNKNOWN_OUTCOME" not in text
+    assert row["notes"][1] in output.read_text()
     assert "关键截图证据" not in text
     assert "private-" not in text
 
@@ -102,6 +113,33 @@ def test_audit_report_cli_returns_generated_image_path(tmp_path, report_fonts):
     assert payload["png"] == str(output.with_suffix(".png"))
     assert output.with_suffix(".png").is_file()
     assert payload["rows"] == []
+
+
+def test_default_broker_report_uses_utc8_day_folder_and_preserves_existing_reports(
+    tmp_path, monkeypatch, report_fonts
+):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(1775577660, tz=tz)  # 2026-04-08 00:01 UTC+8
+
+    monkeypatch.setattr("mobilerun.workflow.cli.datetime", FixedDatetime)
+    reports = tmp_path / "broker-daily-inspection/reports"
+    reports.mkdir(parents=True)
+    legacy = reports / "2026-04-08.json"
+    legacy.write_text("legacy export")
+    args = ["--root", str(tmp_path), "audit-report", "--workflow", "broker-daily-inspection"]
+    runner = CliRunner()
+    for number in (2, 3):
+        result = runner.invoke(workflow_cli, args)
+        assert result.exit_code == 0, result.exception
+        payload = json.loads(result.output)
+        stem = reports / "2026-04-08" / f"2026-04-08_{number:02d}"
+        for key, suffix in (("report", ".html"), ("json", ".json"), ("png", ".png")):
+            path = stem.with_suffix(suffix)
+            assert payload[key] == str(path)
+            assert path.is_file()
+    assert legacy.read_text() == "legacy export"
 
 
 def test_audit_report_uses_final_session_and_only_marks_successful_recovery(tmp_path):

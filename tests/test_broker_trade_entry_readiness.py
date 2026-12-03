@@ -1,0 +1,79 @@
+"""Replay the startup trade-tab step against synthetic Android accessibility trees."""
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from mobilerun.capabilities import resolve_capabilities
+from mobilerun.macro.replay import MacroPlayer
+from mobilerun.macro.state import MACRO_SCHEMA_VERSION
+
+PACKAGE = "com.hexin.plat.android"
+SELECTOR = {"resource_id": f"{PACKAGE}:id/title", "text": "交易"}
+
+
+def tree(*, package=PACKAGE, copies=1, enabled=True, overlay=False, degraded=False):
+    tabs = [
+        {
+            "contentDescription": "交易",
+            "clickable": True,
+            "enabled": enabled,
+            "bounds": [535, 2203, 725, 2337],
+            "children": [{**SELECTOR, "clickable": False, "enabled": True,
+                          "bounds": [601, 2280, 659, 2323]}],
+        }
+        for _ in range(copies)
+    ]
+    if overlay:
+        tabs.append({"text": "加载中", "bounds": [518, 2082, 614, 2130]})
+    return {"phone_state": {"package": package}, "a11y_tree": tabs, "degraded": degraded}
+
+
+def run_replay(frames, *, seconds, capability=True):
+    driver = SimpleNamespace(
+        portal=SimpleNamespace(get_state=AsyncMock(side_effect=frames)),
+        tap=AsyncMock(return_value=True),
+        get_ui_tree=AsyncMock(return_value=tree()),
+    )
+    recover = AsyncMock(side_effect=AssertionError("must not bypass guarded entry"))
+    player = MacroPlayer(
+        action_set=resolve_capabilities(["broker_inspection"] if capability else []),
+        on_mismatch="recover", recovery_runner=recover, delay_between_actions=0,
+    )
+    player.driver = driver
+    macro = {"macro_schema_version": MACRO_SCHEMA_VERSION, "actions": [
+        {"action_type": "tap_selector", "selector": SELECTOR, "target_ready_seconds": seconds},
+    ]}
+    result = asyncio.run(player.replay_macro_result(macro))
+    recover.assert_not_awaited()
+    return result, driver
+
+
+def test_trade_waits_for_unique_enabled_parent_and_clear_page():
+    result, driver = run_replay([
+        tree(package="android", copies=0), tree(copies=2), tree(enabled=False),
+        tree(overlay=True), tree(degraded=True), tree(),
+    ], seconds=4)
+
+    assert result.success, result.failure_reason
+    assert driver.portal.get_state.await_count == 6
+    driver.tap.assert_awaited_once_with(630, 2270)
+
+
+@pytest.mark.parametrize("blocked", [tree(overlay=True), tree(copies=2), tree(enabled=False)])
+def test_unready_trade_entry_times_out_without_tap_or_ai(blocked):
+    result, driver = run_replay([blocked] * 4, seconds=0.04)
+
+    assert result.status == "BLOCKED"
+    assert "not ready" in result.failure_reason
+    driver.tap.assert_not_awaited()
+
+
+def test_normal_workflow_does_not_use_broker_readiness_rules():
+    result, driver = run_replay([], seconds=0.04, capability=False)
+
+    assert result.success
+    driver.portal.get_state.assert_not_awaited()
+    driver.tap.assert_awaited_once_with(630, 2301)

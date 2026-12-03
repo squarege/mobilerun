@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from mobilerun.capabilities import resolve_capabilities
 from mobilerun.macro.replay import MacroPlayer
 
 PREFIX = "com.hexin.plat.android:id/"
@@ -25,7 +26,8 @@ def _player(tmp_path, states):
     driver = SimpleNamespace(tap=AsyncMock(return_value=True),
                              swipe=AsyncMock(return_value=True),
                              input_text=AsyncMock(return_value=True))
-    player = MacroPlayer(journal_path=str(tmp_path / "journal.jsonl"))
+    player = MacroPlayer(journal_path=str(tmp_path / "journal.jsonl"),
+                         action_set=resolve_capabilities(["broker_inspection"]))
     player._initialize_driver = AsyncMock(return_value=driver)
     player.get_current_state_snapshot = AsyncMock(side_effect=states)
     return player, driver
@@ -41,7 +43,7 @@ def test_session_waits_for_navigation_before_scrolling(tmp_path):
               "session_poll_seconds": 0, "settle_seconds": 0,
               "login_poll_seconds": 0, "max_broker_scrolls": 0}
 
-    assert asyncio.run(player._ensure_broker_session(action)) is True
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is True
     driver.swipe.assert_not_awaited()
     assert driver.tap.await_count == 3
 
@@ -52,7 +54,7 @@ def test_session_never_scrolls_unrecognized_screen(tmp_path):
               "max_broker_scrolls": 12, "login_settle_polls": 1,
               "login_poll_seconds": 0}
 
-    assert asyncio.run(player._ensure_broker_session(action)) is False
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is False
     driver.swipe.assert_not_awaited()
     driver.tap.assert_not_awaited()
     events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
@@ -114,7 +116,7 @@ def test_dark_observation_channel_fails_fast(tmp_path):
     action = {"broker_name": "Example Broker", "session_ready_seconds": 60,
               "session_poll_seconds": 0, "state_degraded_polls": 4}
 
-    assert asyncio.run(player._ensure_broker_session(action)) is False
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is False
     driver.tap.assert_not_awaited()
     assert player.get_current_state_snapshot.await_count == 4
     events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
@@ -130,7 +132,7 @@ def test_tap_then_dark_channel_stops_polling(tmp_path):
               "login_poll_seconds": 0, "login_settle_polls": 10,
               "state_degraded_polls": 4, "max_broker_scrolls": 0}
 
-    assert asyncio.run(player._ensure_broker_session(action)) is False
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is False
     assert driver.tap.await_count == 1
     assert player.get_current_state_snapshot.await_count == 5
     events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
@@ -146,7 +148,7 @@ def test_timeout_event_records_observed_evidence(tmp_path):
     action = {"broker_name": "Example Broker", "session_ready_seconds": 0,
               "max_broker_scrolls": 12, "login_settle_polls": 1, "login_poll_seconds": 0}
 
-    assert asyncio.run(player._ensure_broker_session(action)) is False
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is False
     driver.tap.assert_not_awaited()
     events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
     event = [e for e in events if e.get("reason") == "session_ui_not_ready"][-1]
@@ -162,7 +164,8 @@ def test_stalled_readiness_pokes_app_to_foreground(tmp_path):
                              input_text=AsyncMock(return_value=True),
                              device=SimpleNamespace(shell=shell))
     player = MacroPlayer(journal_path=str(tmp_path / "journal.jsonl"),
-                         delay_between_actions=0, app_package="com.example.app")
+                         delay_between_actions=0, app_package="com.example.app",
+                         action_set=resolve_capabilities(["broker_inspection"]))
     player._initialize_driver = AsyncMock(return_value=driver)
     busy = {"nodes": [_node("Busy", 100)]}
     ready = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
@@ -171,7 +174,7 @@ def test_stalled_readiness_pokes_app_to_foreground(tmp_path):
               "session_poll_seconds": 0, "poke_at_poll": 3,
               "poke_settle_seconds": 0, "login_poll_seconds": 0}
 
-    assert asyncio.run(player._ensure_broker_session(action)) is True
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is True
     assert shell.await_count == 2
     invoked = shell.await_args_list[0].args[0]
     assert "monkey -p com.example.app" in invoked
@@ -189,7 +192,7 @@ def test_full_page_broker_selection_list_picks_broker(tmp_path):
               "login_poll_seconds": 0, "login_settle_polls": 1,
               "max_broker_scrolls": 12}
 
-    assert asyncio.run(player._ensure_broker_session(action)) is True
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is True
     assert driver.tap.await_count == 2
     driver.swipe.assert_not_awaited()
     events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
@@ -218,6 +221,6 @@ def test_edge_sitting_broker_card_is_nudged_before_tap(tmp_path):
               "login_poll_seconds": 0, "login_settle_polls": 1,
               "max_broker_scrolls": 12}
 
-    assert asyncio.run(player._ensure_broker_session(action)) is True
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is True
     driver.swipe.assert_awaited_once()
     assert driver.tap.await_count == 2
