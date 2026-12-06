@@ -155,7 +155,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
       : undefined;
 
   return (
-    <aside className="drawer">
+    <>
       <div className="drawer-tabs">
         <button
           type="button"
@@ -644,6 +644,6 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
           </div>
         </div>
       )}
-    </aside>
+    </>
   );
 };

@@ -70,7 +70,7 @@ export const StepNode: React.FC<NodeProps<StepFlowNode>> = ({ data }) => {
       } ${diffState === "modified" && mode === "edit" ? "diff-modified" : ""} ${runCls}`}
       onClick={() => onSelect(step.index)}
     >
-      <Handle type="target" position={Position.Left} />
+      <Handle type="target" position={Position.Top} />
       {badge && <span className={`step-badge ${badge.cls}`}>{badge.text}</span>}
       <div className="step-head">
         <span className="step-icon">{ICONS[step.node_kind] || "•"}</span>
@@ -78,33 +78,35 @@ export const StepNode: React.FC<NodeProps<StepFlowNode>> = ({ data }) => {
           #{step.index + 1} · {step.step_id}
         </span>
       </div>
-      <div className="step-title">{step.title}</div>
+      <div className="step-title" title={step.title}>{step.title}</div>
       <div className="step-summary">{step.summary}</div>
       <div className="step-foot">
         <span>{footLeft}</span>
         <span style={{ fontFamily: "var(--mono)" }}>{pageShort}</span>
       </div>
-      <Handle type="source" position={Position.Right} />
+      <Handle type="source" position={Position.Bottom} />
     </div>
   );
 };
 
 export interface AppendNodeData extends Record<string, unknown> {
-  disabled: boolean;
-  onAppend: () => void;
+  onAppend: (x: number, y: number) => void;
 }
 export type AppendFlowNode = Node<AppendNodeData, "appendNode">;
 
 export const AppendNode: React.FC<NodeProps<AppendFlowNode>> = ({ data }) => (
-  <div
-    className="append-node"
-    style={{ opacity: data.disabled ? 0.45 : 1 }}
-    onClick={() => {
-      if (!data.disabled) data.onAppend();
-    }}
-  >
-    <Handle type="target" position={Position.Left} />
-    <div style={{ fontSize: 18, marginBottom: 2 }}>+</div>
-    <div>追加检查/步骤</div>
+  <div className="append-node">
+    <Handle type="target" position={Position.Top} />
+    <button
+      type="button"
+      className="nodrag nopan"
+      onClick={(event) => {
+        event.stopPropagation();
+        const bounds = event.currentTarget.getBoundingClientRect();
+        data.onAppend(bounds.left + bounds.width / 2, bounds.bottom);
+      }}
+    >
+      + 追加检查/步骤
+    </button>
   </div>
 );

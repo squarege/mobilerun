@@ -57,9 +57,11 @@ export const PlusEdge: React.FC<EdgeProps<PlusFlowEdge>> = ({
               type="button"
               className="edge-plus-btn"
               title="在此处插入检查核对或操作步骤"
+              aria-label={`在第 ${data.insertIndex + 1} 步前插入步骤`}
               onClick={(evt) => {
                 evt.stopPropagation();
-                data.onRequestInsert(data.insertIndex, evt.clientX, evt.clientY);
+                const bounds = evt.currentTarget.getBoundingClientRect();
+                data.onRequestInsert(data.insertIndex, bounds.left + bounds.width / 2, bounds.bottom);
               }}
             >
               +

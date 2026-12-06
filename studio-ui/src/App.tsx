@@ -1,17 +1,22 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BackgroundVariant,
   Controls,
   MarkerType,
   MiniMap,
+  PanOnScrollMode,
   ReactFlow,
+  useReactFlow,
+  useStore,
   type EdgeTypes,
+  type NodeOrigin,
   type NodeTypes,
 } from "@xyflow/react";
 import { api } from "./api";
 import { PlusEdge, type PlusFlowEdge } from "./components/PlusEdge";
 import { RightDrawer, type ChatItem } from "./components/RightDrawer";
+import { SidePanel } from "./components/SidePanel";
 import {
   AppendNode,
   StepNode,
@@ -38,6 +43,31 @@ const edgeTypes: EdgeTypes = {
   plusEdge: PlusEdge,
 };
 
+const STEP_WIDTH = 304;
+const STEP_HEIGHT = 134;
+const STEP_SPACING = 176;
+const NODE_ORIGIN: NodeOrigin = [0.5, 0];
+
+function CanvasViewport({ workflowKey }: { workflowKey: string }) {
+  const width = useStore((state) => state.width);
+  const { getViewport, setViewport, viewportInitialized } = useReactFlow();
+  const previous = useRef<{ width: number; workflowKey: string } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!viewportInitialized || width <= 0) return;
+    const last = previous.current;
+    previous.current = { width, workflowKey };
+    if (last?.workflowKey !== workflowKey) {
+      void setViewport({ x: width / 2, y: 72, zoom: Math.min(1, (width - 16) / STEP_WIDTH) });
+    } else if (width !== last.width) {
+      const viewport = getViewport();
+      void setViewport({ ...viewport, x: viewport.x + (width - last.width) / 2 });
+    }
+  }, [getViewport, setViewport, viewportInitialized, width, workflowKey]);
+
+  return null;
+}
+
 const WELCOME_MSG: ChatItem = {
   id: "welcome",
   role: "agent",
@@ -56,6 +86,8 @@ export default function App() {
   const [trialDevice, setTrialDevice] = useState<string | null>(null);
   const [trialId, setTrialId] = useState<string | null>(null);
   const requestSequence = useRef(0);
+  const [leftCollapsed, setLeftCollapsed] = useState(() => window.matchMedia("(max-width: 800px)").matches);
+  const [rightCollapsed, setRightCollapsed] = useState(() => window.matchMedia("(max-width: 800px)").matches);
 
   const [mode, setMode] = useState<"edit" | "run">("edit");
   const [drawerTab, setDrawerTab] = useState<"agent" | "inspector" | "review">("agent");
@@ -464,12 +496,11 @@ export default function App() {
     const displaySteps = previewProposal?.proposal.preview_nodes || workflow.nodes;
     const previewIndices = new Set(previewProposal?.proposal.affected_indices || []);
     const isDraft = workflow.status === "draft";
-    const stepSpacingX = 290;
-
     const nodesOut: Array<StepFlowNode | AppendFlowNode> = displaySteps.map((step, idx) => ({
       id: `step-${idx}`,
       type: "stepNode",
-      position: { x: 40 + idx * stepSpacingX, y: 150 },
+      position: { x: 0, y: idx * STEP_SPACING },
+      style: { width: STEP_WIDTH, height: STEP_HEIGHT },
       draggable: false,
       data: {
         step,
@@ -498,21 +529,15 @@ export default function App() {
       });
     }
 
-    if (mode === "edit" && !previewProposal) {
+    if (mode === "edit" && isDraft && !previewProposal) {
       const appendIdx = displaySteps.length;
       nodesOut.push({
         id: "append-node",
         type: "appendNode",
-        position: { x: 40 + appendIdx * stepSpacingX, y: 185 },
+        position: { x: 0, y: appendIdx * STEP_SPACING },
         draggable: false,
         data: {
-          disabled: !isDraft,
-          onAppend: () =>
-            setInsertPopup({
-              insertIndex: appendIdx,
-              x: window.innerWidth / 2,
-              y: 260,
-            }),
+          onAppend: (x, y) => setInsertPopup({ insertIndex: appendIdx, x, y }),
         },
       });
       if (appendIdx > 0) {
@@ -632,9 +657,14 @@ export default function App() {
       </header>
 
       {/* Main 3-Column Body */}
-      <div className="studio-body">
+      <div className={`studio-body${leftCollapsed ? " left-collapsed" : ""}${rightCollapsed ? " right-collapsed" : ""}`}>
         {/* Left Sidebar: Workflows & ADB Devices */}
-        <aside className="sidebar">
+        <SidePanel
+          side="left"
+          title="工作流与设备"
+          collapsed={leftCollapsed}
+          onToggle={() => setLeftCollapsed((value) => !value)}
+        >
           <div className="sidebar-section">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
               <strong style={{ fontSize: 12 }}>已连接手机 (Linux ADB)</strong>
@@ -692,6 +722,7 @@ export default function App() {
                 <div
                   key={item.id}
                   className={`wf-item ${item.id === selectedWfId ? "active" : ""}`}
+                  title={item.name}
                   onClick={() => handleSelectWorkflow(item.id)}
                 >
                   <div className="wf-item-name">{item.name}</div>
@@ -707,7 +738,7 @@ export default function App() {
               ))
             )}
           </div>
-        </aside>
+        </SidePanel>
 
         {/* Center: Real React Flow Canvas */}
         <div className="canvas-container">
@@ -737,12 +768,16 @@ export default function App() {
               edges={flowEdges}
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
-              fitView
-              fitViewOptions={{ padding: 0.25 }}
+              nodeOrigin={NODE_ORIGIN}
+              panOnScroll
+              panOnScrollMode={PanOnScrollMode.Vertical}
+              zoomOnScroll={false}
+              minZoom={0.05}
               nodesDraggable={false}
               nodesConnectable={false}
               proOptions={{ hideAttribution: true }}
             >
+              <CanvasViewport workflowKey={`${workflow.id}:${workflow.version}`} />
               <Background variant={BackgroundVariant.Dots} gap={20} size={1.2} color="#cbd5e1" />
               <Controls showInteractive={false} />
               <MiniMap nodeStrokeWidth={3} zoomable pannable />
@@ -768,23 +803,30 @@ export default function App() {
         </div>
 
         {/* Right Drawer */}
-        <RightDrawer
-          workflow={workflow}
-          selectedStepIndex={selectedStepIndex}
-          diff={diff}
-          runs={runs}
-          activeRun={activeRun}
-          matchingRun={matchingRun}
-          drawerTab={drawerTab}
-          setDrawerTab={setDrawerTab}
-          chatItems={chatItems}
-          onSendAgentPrompt={handleSendAgentPrompt}
-          onApplyProposal={handleApplyProposal}
-          onDiscardProposal={handleDiscardProposal}
-          onPatchStep={handlePatch}
-          onSelectRun={handleSelectRun}
-          busy={busy}
-        />
+        <SidePanel
+          side="right"
+          title="操作面板"
+          collapsed={rightCollapsed}
+          onToggle={() => setRightCollapsed((value) => !value)}
+        >
+          <RightDrawer
+            workflow={workflow}
+            selectedStepIndex={selectedStepIndex}
+            diff={diff}
+            runs={runs}
+            activeRun={activeRun}
+            matchingRun={matchingRun}
+            drawerTab={drawerTab}
+            setDrawerTab={setDrawerTab}
+            chatItems={chatItems}
+            onSendAgentPrompt={handleSendAgentPrompt}
+            onApplyProposal={handleApplyProposal}
+            onDiscardProposal={handleDiscardProposal}
+            onPatchStep={handlePatch}
+            onSelectRun={handleSelectRun}
+            busy={busy}
+          />
+        </SidePanel>
       </div>
 
       {/* Bottom AI-Native CLI Parity Bar */}

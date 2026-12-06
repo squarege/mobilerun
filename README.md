@@ -175,13 +175,22 @@ Read the full [framework documentation](https://docs.mobilerun.ai/framework/quic
 
 ## Workflow Studio
 
-Run the Studio from the checkout. Python serves the bundled frontend.
+From the repository root, start Studio with `uv`. The Python service serves both the bundled frontend and its API.
 
 ```bash
 uv run mobilerun workflow studio --host 127.0.0.1 --port 8765
 ```
 
-Open the startup link in your browser. For a remote workspace, use a private port forward and pass the startup token on the first visit. Treat the link as an operator credential.
+Open the terminal's startup link in your browser. It includes the access token for the first visit. The service reads `./workflows/` by default. For a remote workspace, use a private port forward and append the startup token to the forwarded URL.
+
+After editing `studio-ui/`, rebuild the bundled assets from the repository root.
+
+```bash
+npm --prefix studio-ui ci
+npm --prefix studio-ui run build
+```
+
+See the [Studio runbook](docs/workflow-runbook.md#workflow-studio) for startup, login, and troubleshooting.
 
 The built-in logistics example uses a fixture app package and synthetic screen snapshots. Use it for offline validation and assertion simulation. Live trials require an explicitly selected online Android device and operator confirmation. Use the dedicated preflight and confirmed `workflow broker-run` path for brokerage inspections.
 

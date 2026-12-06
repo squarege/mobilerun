@@ -1,5 +1,38 @@
 # 工作流测试基座使用指南
 
+## Workflow Studio
+
+### 启动与登录
+
+在已安装 `uv` 的环境中，进入仓库根目录（包含 `pyproject.toml` 和 `studio-ui/` 的目录），启动 Studio。
+
+```bash
+uv run mobilerun workflow studio --host 127.0.0.1 --port 8765
+```
+
+Python 服务同时提供网页和 API，前端使用 `mobilerun/studio/static/` 内已构建的文件。服务默认加载仓库根目录下的 `workflows/`。如果要查看另一套工作流，把 `--root` 写在 `studio` 前。
+
+```bash
+uv run mobilerun workflow --root /path/to/workflows studio --host 127.0.0.1 --port 8765
+```
+
+1. 等终端显示 `Uvicorn running`，打开同一终端打印的启动链接。链接里的 `token=` 后面是本次启动的访问令牌。
+2. 如果已经打开了登录页，可以粘贴令牌后点击「进入」。浏览器登录后保存会话 Cookie。按默认配置重启服务后，使用新终端输出的令牌。
+3. 如果 Studio 运行在远程机器上，先通过工作区的私有端口转发面板转发 `8765`，再打开转发地址并附上同一个 `?token=…`。有访问令牌的启动链接应保存在本机。
+
+终端保持运行时可以继续使用页面。按 `Ctrl+C` 停止服务。如果端口已被占用，重新启动时可改用 `--port 8766`。用相同端口访问 `/api/health` 可检查服务是否在线，例如 `curl http://127.0.0.1:8765/api/health`。响应里的 `ui_built: true` 表示静态入口已就绪。
+
+### 修改前端后重新构建
+
+Node.js 和 npm 用于修改前端后的打包。在仓库根目录执行以下命令，再刷新 Studio 页面。
+
+```bash
+npm --prefix studio-ui ci
+npm --prefix studio-ui run build
+```
+
+构建会更新 `mobilerun/studio/static/`。打开工作流后，可以查看已发布版本，或者从所选版本新建草稿，在草稿上编排、做离线校验和模拟。
+
 ## 1. 首次探索
 
 ```bash
