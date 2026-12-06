@@ -18,6 +18,7 @@ from mobilerun_core_local.driver.android import AndroidDriver
 from mobilerun.agent.utils.trajectory import Trajectory
 from mobilerun.macro.action_spec import ActionSet, action_name
 from mobilerun.macro.actions import BUILTIN_ACTIONS
+from mobilerun.macro.assertions import evaluate_scoped_assertion
 from mobilerun.macro.contracts import RecoveryOutcome, RunResult
 from mobilerun.macro.handoff import run_agent_handoff
 from mobilerun.macro.journal import RunJournal
@@ -634,13 +635,25 @@ class MacroPlayer:
                 action_type=action_type,
                 action=self._journal_action(action),
             )
+            self._last_assertion_verdict = None
             success = completed_by_recovery or await self.replay_action(action, current_state=current_state)
             if not success and guarded_tap:
                 # Do not let coordinate-based AI recovery bypass the explicit tap guard.
                 self.journal.append("step", index=step_index, step=step_number,
                                     status="BLOCKED", action_type=action_type)
                 return self._failed_result(result, offset, "guarded tap target not ready or tap failed", status="BLOCKED")
-            if not success and not self._is_high_risk(action) and self.on_mismatch == "recover":
+            assertion_verdict = getattr(self, "_last_assertion_verdict", None)
+            skip_assertion_recovery = (
+                assertion_verdict is not None
+                and assertion_verdict.failure_code
+                in {"VALUE_MISMATCH", "AMBIGUOUS_TARGET", "OBSERVATION_UNAVAILABLE"}
+            )
+            if (
+                not success
+                and not self._is_high_risk(action)
+                and not skip_assertion_recovery
+                and self.on_mismatch == "recover"
+            ):
                 try:
                     failure_state = await self.get_current_state_snapshot()
                 except Exception:
@@ -679,6 +692,10 @@ class MacroPlayer:
                             return self._failed_result(result, offset, "recovery rejoin verification failed", status="BLOCKED")
                         verified_recoveries.append(outcome)
                         recovered = True
+                        if action_type == "assert_scoped_field":
+                            # Never allow recovery to mark an assertion completed; always re-verify with the original rule.
+                            completed_by_recovery = False
+                        self._last_assertion_verdict = None
                         success = completed_by_recovery or await self.replay_action(action, current_state=current_state)
                     elif outcome.status == "UNKNOWN_OUTCOME":
                         return self._failed_result(
@@ -689,17 +706,27 @@ class MacroPlayer:
                         )
             if not success:
                 status = "UNKNOWN_OUTCOME" if self._is_high_risk(action) or side_effect_executed else "FAILED"
+                final_verdict = getattr(self, "_last_assertion_verdict", None)
+                failure_reason = f"{status.lower()}: action failed: {action_type}"
+                if final_verdict is not None:
+                    failure_reason = f"{final_verdict.failure_code}: {final_verdict.reason}"
+                    result.details["failure_code"] = final_verdict.failure_code
                 self.journal.append(
                     "step",
                     index=step_index,
                     step=step_number,
                     status=status,
                     action_type=action_type,
+                    **(
+                        {"failure_code": final_verdict.failure_code}
+                        if final_verdict is not None
+                        else {}
+                    ),
                 )
                 return self._failed_result(
                     result,
                     offset,
-                    f"{status.lower()}: action failed: {action_type}",
+                    failure_reason,
                     status=status,
                 )
 
@@ -847,6 +874,15 @@ class MacroPlayer:
 
     def _recovery_rejoin_evidence(self, action, next_action, state, *, completed):
         """Evaluate the current checkpoint without polling or operating the device."""
+        if action_name(action) == "assert_scoped_field":
+            if completed:
+                return False, "assertions cannot be completed by recovery; executor must re-verify"
+            if not (action.get("page_anchors") or (action.get("pre_state") or {}).get("nodes")):
+                return False, "assertion rejoin requires page_anchors or pre_state node evidence"
+            verdict = evaluate_scoped_assertion(action, state)
+            if verdict.failure_code in {"OBSERVATION_UNAVAILABLE", "WRONG_PAGE"}:
+                return False, verdict.reason
+            return True, "assertion page ready for original-rule re-verification"
         if completed and (verifier := self.completion_verifier(action)):
             return verifier(self, action, next_action, state)
         expected = self._recovery_expected_state(action, next_action, completed)

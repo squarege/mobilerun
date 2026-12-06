@@ -5,6 +5,7 @@ import logging
 import time
 
 from mobilerun.macro.action_spec import ActionSpec
+from mobilerun.macro.assertions import assert_scoped_field
 
 logger = logging.getLogger(__name__)
 
@@ -330,6 +331,11 @@ BUILTIN_ACTIONS = {
             "source_selector",
             "point",
         ),
+    ),
+    "assert_scoped_field": ActionSpec(
+        assert_scoped_field,
+        recovery_fields=None,
+        describe=lambda action: str(action.get("label") or action.get("intent") or ""),
     ),
     "type_secret": ActionSpec(
         type_secret, recovery_fields=("secret_id",), required_fields=("secret_id",)

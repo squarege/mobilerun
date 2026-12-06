@@ -14,6 +14,7 @@ import yaml
 from mobilerun.capabilities import CAPABILITY_NAMES
 from mobilerun.workflow.anomalies import AnomalyManager
 from mobilerun.workflow.audit_report import collect_audit_rows, generate_audit_report
+from mobilerun.workflow.control_plane import ControlPlaneError, WorkflowControlPlane
 from mobilerun.workflow.registry import WorkflowRegistry
 from mobilerun.workflow.run_paths import BROKER_WORKFLOW_ID, INSPECTION_TZ
 
@@ -429,3 +430,112 @@ def repair_workflow(
         applied = manager.apply_plan(plan["plan_id"], ctx.obj["registry"])
         response = applied
     click.echo(json.dumps(response, ensure_ascii=False, indent=2))
+
+
+@workflow_cli.command("studio")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Bind address (use 0.0.0.0 for direct LAN/sandbox exposure).")
+@click.option("--port", type=int, default=8765, show_default=True, help="HTTP port.")
+@click.option("--token", default=None, help="Explicit access token; auto-generated if omitted.")
+@click.option("--no-auth", is_flag=True, help="Disable access token auth (only for trusted localhost).")
+@click.option("--provider", default=None, help="Optional LLM provider for embedded Agent panel.")
+@click.option("--model", default=None, help="Optional LLM model for embedded Agent panel.")
+@click.option("--config", "config_path", default=None, help="Optional Mobilerun config.yaml path.")
+@click.pass_context
+def studio_server(ctx, host, port, token, no_auth, provider, model, config_path):
+    """Launch the visual node-canvas Workflow Studio web server."""
+    from mobilerun.studio.server import run_studio_server
+
+    run_studio_server(
+        ctx.obj["registry"].root,
+        host=host,
+        port=port,
+        startup_token="" if no_auth else token,
+        provider=provider,
+        model=model,
+        config_path=config_path,
+    )
+
+
+@workflow_cli.group("draft")
+@click.pass_context
+def draft_cli(ctx):
+    """Create, patch, diff, and simulate workflow drafts (same API as Web Studio)."""
+    ctx.obj["cp"] = WorkflowControlPlane(ctx.obj["registry"].root)
+
+
+@draft_cli.command("create")
+@click.argument("workflow_id")
+@click.option("--from-version", "source_version", type=int, default=None)
+@click.option("--rationale", default="", help="Reason for branching a new draft.")
+@click.pass_context
+def draft_create(ctx, workflow_id, source_version, rationale):
+    """Branch a new immutable draft from an active or specified version."""
+    try:
+        wf = ctx.obj["cp"].create_draft(
+            workflow_id, source_version=source_version, rationale=rationale
+        )
+    except ControlPlaneError as exc:
+        raise click.ClickException(exc.message) from exc
+    click.echo(json.dumps(wf, ensure_ascii=False, indent=2))
+
+
+@draft_cli.command("patch")
+@click.argument("workflow_id")
+@click.option("--version", type=int, required=True, help="Target draft version.")
+@click.option("--ops-json", required=True, help="JSON array of typed patch operations.")
+@click.option("--rationale", default="", help="Human-readable rationale.")
+@click.pass_context
+def draft_patch(ctx, workflow_id, version, ops_json, rationale):
+    """Apply typed patch operations to a draft workflow."""
+    try:
+        ops = json.loads(ops_json)
+        res = ctx.obj["cp"].apply_patch(workflow_id, version, ops, rationale=rationale)
+    except (json.JSONDecodeError, ControlPlaneError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+@draft_cli.command("diff")
+@click.argument("workflow_id")
+@click.option("--version", type=int, required=True)
+@click.option("--against", "base_version", type=int, default=None)
+@click.pass_context
+def draft_diff(ctx, workflow_id, version, base_version):
+    """Compute a business-readable semantic diff between two workflow versions."""
+    try:
+        diff = ctx.obj["cp"].semantic_diff(workflow_id, version, base_version)
+    except (ControlPlaneError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(diff, ensure_ascii=False, indent=2))
+
+
+@draft_cli.command("simulate")
+@click.argument("workflow_id")
+@click.option("--version", type=int, required=True)
+@click.option("--step", "step_index", type=int, required=True, help="0-based assertion step index.")
+@click.option("--against", "base_version", type=int, default=None)
+@click.pass_context
+def draft_simulate(ctx, workflow_id, version, step_index, base_version):
+    """Run deterministic zero-LLM positive/negative simulation for an assertion step."""
+    try:
+        sim = ctx.obj["cp"].simulate_assertion(
+            workflow_id, version, step_index, base_version=base_version
+        )
+    except (ControlPlaneError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(sim, ensure_ascii=False, indent=2))
+
+
+@workflow_cli.command("rollback")
+@click.argument("workflow_id")
+@click.option("--version", "target_version", type=int, required=True)
+@click.option("--reason", default="", help="Reason for rolling back active pointer.")
+@click.pass_context
+def rollback_workflow(ctx, workflow_id, target_version, reason):
+    """Atomically roll back active.json to a validated historical version."""
+    cp = WorkflowControlPlane(ctx.obj["registry"].root)
+    try:
+        wf = cp.rollback(workflow_id, target_version, reason=reason)
+    except (ControlPlaneError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(wf, ensure_ascii=False, indent=2))

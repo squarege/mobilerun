@@ -17,7 +17,7 @@ _PRIVATE_WORKFLOW_MARKERS = (
 )
 _SECRET_ASSIGNMENT = re.compile(
     r"(?P<name>api[_-]?key|auth[_-]?token|access[_-]?token|password|passwd|"
-    r"secret(?![_-]?id)|private[_-]?key)\s*[:=]\s*[\"']?(?P<value>[^\s,\"']+)",
+    r"secret(?![_-]?id)|private[_-]?key)\s*[:=]\s*(?P<quote>[\"']?)(?P<value>[^\s,\"']+)",
     re.IGNORECASE,
 )
 _TOKEN_PATTERNS = (
@@ -85,6 +85,9 @@ def check_text(path: str, text: str) -> list[str]:
 
     for match in _SECRET_ASSIGNMENT.finditer(text):
         value = match.group("value")
+        # JavaScript minifiers emit unquoted boolean properties as !0 or !1.
+        if path.endswith(".js") and not match.group("quote") and value in {"!0", "!1"}:
+            continue
         if not _is_placeholder(value):
             violations.append(f"contains a non-placeholder {match.group('name')} value")
             break

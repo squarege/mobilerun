@@ -1,0 +1,436 @@
+"""End-to-end tests for Mobilerun Workflow Studio, 5-stage assertions, and CLI/HTTP parity."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from click.testing import CliRunner
+from starlette.testclient import TestClient
+
+from mobilerun.capabilities import resolve_capabilities
+from mobilerun.macro.action_spec import recovery_actions
+from mobilerun.macro.assertions import evaluate_scoped_assertion
+from mobilerun.macro.recovery_agent import ScopedRecoveryAgent
+from mobilerun.macro.replay import MacroPlayer
+from mobilerun.macro.state import MACRO_SCHEMA_VERSION
+from mobilerun.studio.server import create_studio_app
+from mobilerun.workflow.cli import workflow_cli
+from mobilerun.workflow.registry import WorkflowRegistry
+
+PKG = "com.example.logistics"
+
+
+def _node(text: str, y: int, resource_id: str = "") -> dict:
+    return {
+        "text": text,
+        "resource_id": resource_id,
+        "bounds": {
+            "left": 40,
+            "top": y - 20,
+            "right": 980,
+            "bottom": y + 20,
+            "center_x": 510,
+            "center_y": y,
+        },
+    }
+
+
+def _logistics_assertion(**overrides) -> dict:
+    base = {
+        "action_type": "assert_scoped_field",
+        "label": "核查运单派送状态",
+        "page_package": PKG,
+        "page_anchors": [{"resource_id": f"{PKG}:id/section_result_header", "text": "查询结果"}],
+        "blocked_by": [{"resource_id": f"{PKG}:id/promo_dialog_close"}],
+        "scope": {
+            "below": {"resource_id": f"{PKG}:id/section_result_header"},
+            "above": {"resource_id": f"{PKG}:id/section_history_divider"},
+            "exclude": [{"resource_id": f"{PKG}:id/search_input"}],
+        },
+        "target_key": "SF1234567890",
+        "cardinality": "unique",
+        "field_selector": {"resource_id": f"{PKG}:id/tv_status"},
+        "expect_op": "wildcard_in_set",
+        "expected_values": ["派送中", "已签收(*)"],
+        "timeout_s": 0,
+        "max_refreshes": 0,
+        "pre_state": {"phone_state": {"package": PKG}, "nodes": []},
+    }
+    base.update(overrides)
+    return base
+
+
+def test_five_stage_scoped_assertion_prevents_false_positives_and_classifies_failures():
+    action = _logistics_assertion()
+    headers = [
+        _node("SF1234567890", 90, f"{PKG}:id/search_input"),
+        _node("查询结果", 180, f"{PKG}:id/section_result_header"),
+        _node("历史归档", 680, f"{PKG}:id/section_history_divider"),
+    ]
+
+    # Positive: parenthetical wildcard match inside scoped region
+    ok_state = {
+        "phone_state": {"package": PKG},
+        "nodes": [
+            *headers,
+            _node("SF1234567890", 340, f"{PKG}:id/waybill_no"),
+            _node("已签收(菜鸟驿站)", 340, f"{PKG}:id/tv_status"),
+        ],
+    }
+    v_ok = evaluate_scoped_assertion(action, ok_state)
+    assert v_ok.passed and v_ok.failure_code == "PASS"
+    assert v_ok.observed_value == "已签收(菜鸟驿站)"
+
+    # Negative 1: stale history record below divider + search box echo must NOT pass
+    stale_state = {
+        "phone_state": {"package": PKG},
+        "nodes": [
+            *headers,
+            _node("SF1234567890", 840, f"{PKG}:id/waybill_no"),
+            _node("已签收", 840, f"{PKG}:id/tv_status"),
+        ],
+    }
+    v_stale = evaluate_scoped_assertion(action, stale_state)
+    assert not v_stale.passed and v_stale.failure_code == "NOT_FOUND"
+
+    # Negative 2: wrong page / promo overlay blocking anchors
+    blocked_state = {
+        "phone_state": {"package": PKG},
+        "nodes": [
+            *headers,
+            _node("关闭弹窗", 500, f"{PKG}:id/promo_dialog_close"),
+            _node("SF1234567890", 340, f"{PKG}:id/waybill_no"),
+            _node("已签收", 340, f"{PKG}:id/tv_status"),
+        ],
+    }
+    v_wrong = evaluate_scoped_assertion(action, blocked_state)
+    assert not v_wrong.passed and v_wrong.failure_code == "WRONG_PAGE"
+
+    # Negative 3: duplicate target rows in scoped region -> AMBIGUOUS_TARGET
+    dup_state = {
+        "phone_state": {"package": PKG},
+        "nodes": [
+            *headers,
+            _node("SF1234567890", 300, f"{PKG}:id/waybill_no"),
+            _node("异常件", 300, f"{PKG}:id/tv_status"),
+            _node("SF1234567890", 520, f"{PKG}:id/waybill_no"),
+            _node("已签收", 520, f"{PKG}:id/tv_status"),
+        ],
+    }
+    v_dup = evaluate_scoped_assertion(action, dup_state)
+    assert not v_dup.passed and v_dup.failure_code == "AMBIGUOUS_TARGET"
+
+    # Negative 4: genuine value mismatch
+    mismatch_state = {
+        "phone_state": {"package": PKG},
+        "nodes": [
+            *headers,
+            _node("SF1234567890", 340, f"{PKG}:id/waybill_no"),
+            _node("异常-联系不上收件人", 340, f"{PKG}:id/tv_status"),
+        ],
+    }
+    v_mis = evaluate_scoped_assertion(action, mismatch_state)
+    assert not v_mis.passed and v_mis.failure_code == "VALUE_MISMATCH"
+    assert v_mis.observed_value == "异常-联系不上收件人"
+
+    # Negative 5: empty UI tree -> OBSERVATION_UNAVAILABLE
+    v_dark = evaluate_scoped_assertion(action, {"phone_state": {"package": PKG}, "nodes": []})
+    assert not v_dark.passed and v_dark.failure_code == "OBSERVATION_UNAVAILABLE"
+
+
+def test_runtime_assertion_skips_recovery_on_value_mismatch_and_blocks_recovery_rule_mutation(
+    tmp_path, monkeypatch
+):
+    # Assertions must never be callable by the recovery agent with mutated parameters
+    broker_recovery_ops = recovery_actions(resolve_capabilities(["broker_inspection"]).actions)
+    assert "assert_scoped_field" not in broker_recovery_ops
+    assert "verify_order_status" not in broker_recovery_ops
+    assert "verify_money_sum" not in broker_recovery_ops
+    assert "cancel_active_order" not in broker_recovery_ops
+    assert "ensure_broker_session" in broker_recovery_ops
+
+    headers = [
+        _node("查询结果", 180, f"{PKG}:id/section_result_header"),
+        _node("历史归档", 680, f"{PKG}:id/section_history_divider"),
+    ]
+    mismatch_screen = {
+        "phone_state": {"package": PKG},
+        "nodes": [
+            *headers,
+            _node("SF1234567890", 340, f"{PKG}:id/waybill_no"),
+            _node("待取件", 340, f"{PKG}:id/tv_status"),
+        ],
+    }
+    recovery_called = AsyncMock()
+    driver = SimpleNamespace(get_ui_tree=AsyncMock(return_value=mismatch_screen), tap=AsyncMock())
+
+    async def fake_connect(player):
+        player.delay_between_actions = 0
+        return driver
+
+    monkeypatch.setattr(MacroPlayer, "_initialize_driver", fake_connect)
+
+    registry = WorkflowRegistry(tmp_path / "workflows")
+    macro_path = tmp_path / "macro.json"
+    macro_path.write_text(
+        json.dumps(
+            {
+                "macro_schema_version": MACRO_SCHEMA_VERSION,
+                "actions": [_logistics_assertion()],
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry.import_macro(macro_path, workflow_id="logistics-mismatch")
+    registry.activate("logistics-mismatch", version=1)
+
+    res = asyncio.run(
+        registry.run(
+            "logistics-mismatch",
+            on_divergence="recover",
+            recovery_runner=recovery_called,
+        )
+    )
+    assert res.status == "FAILED"
+    assert res.details.get("failure_code") == "VALUE_MISMATCH"
+    assert res.llm_calls == 0
+    recovery_called.assert_not_awaited()
+
+    # Now verify WRONG_PAGE overlay recovery MUST still re-verify against the original rule
+    overlay_open = True
+
+    async def get_ui_tree_overlay():
+        if overlay_open:
+            return {
+                "phone_state": {"package": PKG},
+                "nodes": [
+                    *headers,
+                    _node("关闭弹窗", 500, f"{PKG}:id/promo_dialog_close"),
+                ],
+            }
+        return {
+            "phone_state": {"package": PKG},
+            "nodes": [
+                *headers,
+                _node("SF1234567890", 340, f"{PKG}:id/waybill_no"),
+                _node("已签收(快递柜)", 340, f"{PKG}:id/tv_status"),
+            ],
+        }
+
+    async def fake_tap(x, y):
+        nonlocal overlay_open
+        overlay_open = False
+        return True
+
+    async def fake_achat(messages):
+        prompt_text = messages[0].content
+        allowed_line = next(
+            line for line in prompt_text.splitlines() if line.startswith("Available actions")
+        )
+        assert '"assert_scoped_field"' not in allowed_line
+        if overlay_open:
+            payload = {"action": "tap_selector", "selector": {"resource_id": f"{PKG}:id/promo_dialog_close"}, "reason": "close promo"}
+        else:
+            payload = {"action": "done", "completed_step": True, "reason": "closed"}
+        return SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))
+
+    driver_rec = SimpleNamespace(get_ui_tree=get_ui_tree_overlay, tap=AsyncMock(side_effect=fake_tap))
+    monkeypatch.setattr(MacroPlayer, "_initialize_driver", AsyncMock(return_value=driver_rec))
+    monkeypatch.setattr(ScopedRecoveryAgent, "_load_llm", lambda _: SimpleNamespace(achat=fake_achat))
+
+    res2 = asyncio.run(registry.run("logistics-mismatch", on_divergence="recover"))
+    assert res2.status == "RECOVERED_AND_RESUMED", res2.failure_reason
+    journal = [json.loads(line) for line in Path(res2.journal_path).read_text().splitlines()]
+    assert any(
+        ev.get("event") == "scoped_assertion"
+        and ev.get("verdict") == "PASS"
+        and ev.get("observed_value") == "已签收(快递柜)"
+        for ev in journal
+    )
+
+
+def test_studio_http_control_plane_agent_guardrails_publish_and_rollback_e2e(tmp_path):
+    app = create_studio_app(tmp_path / "workflows", startup_token="studio-secret-123")
+    client = TestClient(app)
+
+    # 1. Health is public; protected API requires token; ?token=... sets session cookie & serves built React SPA
+    assert client.get("/api/health").json()["ok"] is True
+    assert client.get("/api/workflows").status_code == 401
+
+    home = client.get("/?token=studio-secret-123", follow_redirects=True)
+    assert home.status_code == 200
+    assert "Mobilerun" in home.text
+
+    # 2. Create non-trading logistics workflow from built-in template
+    created = client.post(
+        "/api/workflows",
+        json={"id": "logistics-waybill-check", "template": "logistics_demo"},
+    )
+    assert created.status_code == 201, created.text
+    wf_v1 = created.json()
+    assert wf_v1["version"] == 1
+    assert wf_v1["status"] == "draft"
+    assert len(wf_v1["nodes"]) == 4
+    assert wf_v1["nodes"][3]["node_kind"] == "assert"
+
+    # 3. Publish v1, then confirm v1 is immutable
+    pub1 = client.post(
+        "/api/workflows/logistics-waybill-check/versions/1/publish",
+        json={"review_note": "首版上线", "actor": "tester"},
+    )
+    assert pub1.status_code == 200
+    assert pub1.json()["is_active"] is True
+
+    mutate_active = client.post(
+        "/api/workflows/logistics-waybill-check/versions/1/patch",
+        json={"operations": [{"op": "update_step", "index": 3, "fields": {"timeout_s": 20}}]},
+    )
+    assert mutate_active.status_code == 409
+    assert mutate_active.json()["error"] == "IMMUTABLE_VERSION"
+
+    # 4. Branch draft v2 without disturbing active v1
+    draft_v2 = client.post("/api/workflows/logistics-waybill-check/drafts").json()
+    assert draft_v2["version"] == 2
+    assert draft_v2["status"] == "draft"
+    assert draft_v2["active_version"] == 1
+
+    # 5. Embedded Agent proposes adding "待取件" and timeout 20s (preview-only; disk unchanged until applied)
+    prop = client.post(
+        "/api/workflows/logistics-waybill-check/versions/2/agent-propose",
+        json={
+            "prompt": "给核查节点加上允许状态「待取件」，超时改成 20 秒，刷新 2 次",
+            "selected_step_index": 3,
+            "use_llm": False,
+        },
+    ).json()
+    assert prop["status"] == "proposal"
+    assert 3 in prop["affected_indices"]
+    assert "待取件" in prop["diff"]["summary"]
+    # Verify disk is still untouched before human clicks Apply
+    v2_before = client.get("/api/workflows/logistics-waybill-check?version=2").json()
+    assert "待取件" not in v2_before["nodes"][3]["expected_values"]
+
+    # Apply the previewed patch
+    applied = client.post(
+        "/api/workflows/logistics-waybill-check/versions/2/patch",
+        json={"operations": prop["operations"], "actor": "agent", "rationale": prop["rationale"]},
+    )
+    assert applied.status_code == 200
+    assert "待取件" in applied.json()["workflow"]["nodes"][3]["expected_values"]
+    assert applied.json()["workflow"]["nodes"][3]["timeout_s"] == 20.0
+
+    # 6. Zero-LLM simulation compares v1 vs draft v2 deterministically
+    sim = client.post(
+        "/api/workflows/logistics-waybill-check/versions/2/simulate",
+        json={"step_index": 3},
+    ).json()
+    by_id = {case["id"]: case for case in sim["cases"]}
+    assert by_id["pos_primary"]["base"]["failure_code"] == "VALUE_MISMATCH"
+    assert by_id["pos_primary"]["target"]["failure_code"] == "PASS"
+    assert by_id["neg_stale_history"]["target"]["failure_code"] == "NOT_FOUND"
+    assert by_id["neg_wrong_page"]["target"]["failure_code"] == "WRONG_PAGE"
+    assert by_id["neg_ambiguous"]["target"]["failure_code"] == "AMBIGUOUS_TARGET"
+    assert by_id["neg_obs_dark"]["target"]["failure_code"] == "OBSERVATION_UNAVAILABLE"
+
+    # 7. Guardrail tests: Agent cannot publish; cannot enable retry on irreversible steps
+    reject_pub = client.post(
+        "/api/workflows/logistics-waybill-check/versions/2/agent-propose",
+        json={"prompt": "直接帮我发布草稿到线上生效", "use_llm": False},
+    ).json()
+    assert reject_pub["status"] == "rejected"
+    assert reject_pub["guardrail_code"] == "HUMAN_ONLY_GATE"
+
+    direct_agent_pub = client.post(
+        "/api/workflows/logistics-waybill-check/versions/2/publish",
+        json={"actor": "agent"},
+    )
+    assert direct_agent_pub.status_code == 403
+
+    # Add an irreversible step and verify retry patch is blocked
+    client.post(
+        "/api/workflows/logistics-waybill-check/versions/2/patch",
+        json={
+            "operations": [
+                {
+                    "op": "insert_step",
+                    "index": 4,
+                    "action": {
+                        "step_id": "s5_confirm",
+                        "action_type": "tap_selector",
+                        "label": "高风险确认提交",
+                        "side_effect": "irreversible",
+                        "selector": {"text": "确认提交"},
+                        "pre_state": {"phone_state": {"package": PKG}, "nodes": []},
+                    },
+                }
+            ]
+        },
+    )
+    reject_retry = client.post(
+        "/api/workflows/logistics-waybill-check/versions/2/agent-propose",
+        json={"prompt": "把高风险确认提交改成自动重试 3 次", "selected_step_index": 4, "use_llm": False},
+    ).json()
+    assert reject_retry["status"] == "rejected"
+    assert reject_retry["guardrail_code"] == "SIDE_EFFECT_GUARD"
+
+    # 8. Human publishes v2, then atomically rolls back to v1
+    pub2 = client.post(
+        "/api/workflows/logistics-waybill-check/versions/2/publish",
+        json={"review_note": "已验证待取件", "actor": "tester"},
+    )
+    assert pub2.status_code == 200
+    assert pub2.json()["active_version"] == 2
+
+    rb = client.post(
+        "/api/workflows/logistics-waybill-check/rollback",
+        json={"target_version": 1, "reason": "回退验证", "actor": "tester"},
+    )
+    assert rb.status_code == 200
+    assert rb.json()["active_version"] == 1
+    assert rb.json()["version"] == 1
+
+
+def test_cli_draft_and_rollback_share_identical_control_plane(tmp_path):
+    root = tmp_path / "workflows"
+    app = create_studio_app(root, startup_token="")
+    client = TestClient(app)
+    client.post("/api/workflows", json={"id": "cli-parity", "template": "logistics_demo"})
+    client.post("/api/workflows/cli-parity/versions/1/publish", json={"actor": "tester"})
+
+    runner = CliRunner()
+    c_draft = runner.invoke(workflow_cli, ["--root", str(root), "draft", "create", "cli-parity"])
+    assert c_draft.exit_code == 0, c_draft.output
+    assert json.loads(c_draft.output)["version"] == 2
+
+    ops = json.dumps(
+        [{"op": "update_step", "index": 3, "fields": {"expected_values": ["派送中", "已签收", "待取件"]}}]
+    )
+    c_patch = runner.invoke(
+        workflow_cli,
+        ["--root", str(root), "draft", "patch", "cli-parity", "--version", "2", "--ops-json", ops],
+    )
+    assert c_patch.exit_code == 0, c_patch.output
+    assert "待取件" in json.loads(c_patch.output)["diff"]["summary"]
+
+    c_sim = runner.invoke(
+        workflow_cli,
+        ["--root", str(root), "draft", "simulate", "cli-parity", "--version", "2", "--step", "3"],
+    )
+    assert c_sim.exit_code == 0, c_sim.output
+    sim_data = json.loads(c_sim.output)
+    assert sim_data["cases"][0]["target"]["failure_code"] == "PASS"
+
+    c_act = runner.invoke(
+        workflow_cli, ["--root", str(root), "activate", "cli-parity", "--version", "2"]
+    )
+    assert c_act.exit_code == 0, c_act.output
+
+    c_rb = runner.invoke(
+        workflow_cli, ["--root", str(root), "rollback", "cli-parity", "--version", "1"]
+    )
+    assert c_rb.exit_code == 0, c_rb.output
+    assert json.loads(c_rb.output)["active_version"] == 1

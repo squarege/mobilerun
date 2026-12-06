@@ -20,14 +20,14 @@ ACTIONS = {
     ),
     "verify_money_sum": ActionSpec(
         actions.verify_money_sum,
-        recovery_fields=("sources", "target"),
+        recovery_fields=None,
         readiness_error=actions.money_input_error,
         describe=_label,
     ),
     "verify_order_status": ActionSpec(
         actions.verify_order_status,
         required_fields=("status_texts",),
-        recovery_fields=("status_texts",),
+        recovery_fields=None,
         describe=_label,
     ),
     "cancel_active_order": ActionSpec(

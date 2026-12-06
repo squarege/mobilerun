@@ -45,6 +45,7 @@ credentials.yaml
 
 backend/
 frontend/
+studio-ui/node_modules/
 
 reddit_python_posts.json
 
