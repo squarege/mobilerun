@@ -17,10 +17,12 @@ import mimetypes
 import secrets
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional, Set
 
 import uvicorn
+from filelock import Timeout
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -72,7 +74,7 @@ class _TokenAuthMiddleware(BaseHTTPMiddleware):
         self.token = token
 
     def _valid(self, candidate: Optional[str]) -> bool:
-        return bool(candidate) and hmac.compare_digest(candidate, self.token)
+        return bool(candidate) and hmac.compare_digest(candidate.encode(), self.token.encode())
 
     async def dispatch(self, request: Request, call_next):
         if not self.token:
@@ -81,23 +83,29 @@ class _TokenAuthMiddleware(BaseHTTPMiddleware):
         if path == "/api/health":
             return await call_next(request)
 
-        query_token = request.query_params.get("token")
-        if self._valid(query_token):
-            # If opening the web UI with ?token=..., set cookie and strip token from URL
-            if not path.startswith("/api/"):
-                resp = RedirectResponse(url=path or "/", status_code=302)
-                resp.set_cookie(AUTH_COOKIE, self.token, httponly=True, samesite="lax")
-                return resp
-            response = await call_next(request)
-            response.set_cookie(AUTH_COOKIE, self.token, httponly=True, samesite="lax")
-            return response
+        if request.method == "GET" and path.endswith("/") and not path.startswith("/api/"):
+            if self._valid(request.query_params.get("token")):
+                response = RedirectResponse(url="./", status_code=302)
+                response.set_cookie(
+                    AUTH_COOKIE, self.token, httponly=True, samesite="lax",
+                    secure=request.url.scheme == "https",
+                )
+                response.headers["Cache-Control"] = "no-store"
+                response.headers["Referrer-Policy"] = "no-referrer"
+                return response
 
         auth_header = request.headers.get("authorization") or ""
         bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else None
         header_token = request.headers.get("x-studio-token") or bearer
         cookie_token = request.cookies.get(AUTH_COOKIE)
 
-        if self._valid(header_token) or self._valid(cookie_token):
+        if self._valid(header_token):
+            return await call_next(request)
+        if self._valid(cookie_token):
+            if request.method not in {"GET", "HEAD"} and request.headers.get("sec-fetch-site") in {
+                "cross-site", "same-site",
+            }:
+                return JSONResponse({"error": "CROSS_ORIGIN_REQUEST"}, status_code=403)
             return await call_next(request)
 
         if path.startswith("/api/"):
@@ -110,7 +118,7 @@ class _TokenAuthMiddleware(BaseHTTPMiddleware):
             "<body style='font-family:sans-serif;max-width:420px;margin:80px auto;padding:20px'>"
             "<h2>Mobilerun Studio 访问受保护</h2>"
             "<p style='color:#475569;font-size:14px'>请使用终端启动时打印的带 <code>?token=...</code> 链接打开，或在下方粘贴访问令牌：</p>"
-            "<form method='get' action='/' style='display:flex;gap:8px'>"
+            "<form method='get' style='display:flex;gap:8px'>"
             "<input name='token' type='password' placeholder='粘贴访问令牌' style='flex:1;padding:8px;border:1px solid #cbd5e1;border-radius:8px'/>"
             "<button type='submit' style='padding:8px 14px;background:#0284c7;color:#fff;border:none;border-radius:8px;cursor:pointer'>进入</button>"
             "</form></body>",
@@ -136,6 +144,8 @@ def create_studio_app(
     hub = _EventHub()
     ui_dir = static_dir or STATIC_DIR
     trials: Dict[str, Dict[str, Any]] = {}
+    running_devices: set[str] = set()
+    trial_tasks: set[asyncio.Task] = set()
     token = "" if startup_token == "" else (startup_token or secrets.token_urlsafe(18))
 
     async def _json_body(request: Request) -> Dict[str, Any]:
@@ -154,15 +164,27 @@ def create_studio_app(
             return JSONResponse({"error": "NOT_FOUND", "message": str(exc)}, status_code=404)
         if isinstance(exc, ValueError):
             return JSONResponse({"error": "BAD_REQUEST", "message": str(exc)}, status_code=400)
+        if isinstance(exc, Timeout):
+            return JSONResponse({"error": "WORKFLOW_BUSY", "message": "工作流正在修改，请稍后重试"}, status_code=409)
         logger.exception("Unhandled Studio API error")
-        return JSONResponse({"error": "INTERNAL_ERROR", "message": str(exc)}, status_code=500)
+        return JSONResponse({"error": "INTERNAL_ERROR", "message": "Studio 请求处理失败"}, status_code=500)
+
+    def _confirmed_operator(body: Dict[str, Any]) -> str:
+        if body.get("actor") == "agent" or body.get("confirm") is not True:
+            raise ControlPlaneError("HUMAN_ONLY_GATE", "此操作需要在 Studio 中人工确认", status_code=403)
+        return "studio-operator"
+
+    def _required_revision(body: Dict[str, Any]) -> str:
+        revision = body.get("revision")
+        if not isinstance(revision, str) or not revision:
+            raise ControlPlaneError("REVISION_REQUIRED", "需要提交已审阅的工作流修订号", status_code=409)
+        return revision
 
     async def health(request: Request) -> JSONResponse:
         return JSONResponse(
             {
                 "ok": True,
                 "auth_required": bool(token),
-                "workflows_root": str(cp.root),
                 "ui_built": (ui_dir / "index.html").is_file(),
             }
         )
@@ -228,6 +250,7 @@ def create_studio_app(
                 version,
                 body.get("operations") or [],
                 actor=str(body.get("actor") or "tester"),
+                revision=body.get("revision"),
             )
             return JSONResponse(res)
         except Exception as exc:
@@ -244,6 +267,7 @@ def create_studio_app(
                 body.get("operations") or [],
                 actor=str(body.get("actor") or "tester"),
                 rationale=str(body.get("rationale") or ""),
+                revision=_required_revision(body),
             )
             hub.publish("workflow_updated", {"workflow_id": wf_id, "version": version})
             return JSONResponse(res)
@@ -287,7 +311,8 @@ def create_studio_app(
                 wf_id,
                 version,
                 review_note=str(body.get("review_note") or ""),
-                actor=str(body.get("actor") or "tester"),
+                actor=_confirmed_operator(body),
+                revision=_required_revision(body),
             )
             hub.publish("workflow_updated", {"workflow_id": wf_id, "version": version, "event": "published"})
             return JSONResponse(wf)
@@ -303,7 +328,7 @@ def create_studio_app(
                 wf_id,
                 target_v,
                 reason=str(body.get("reason") or ""),
-                actor=str(body.get("actor") or "tester"),
+                actor=_confirmed_operator(body),
             )
             hub.publish("workflow_updated", {"workflow_id": wf_id, "version": target_v, "event": "rolled_back"})
             return JSONResponse(wf)
@@ -322,6 +347,7 @@ def create_studio_app(
                 str(body.get("prompt") or ""),
                 selected_step_index=int(sel) if sel is not None else None,
                 use_llm=bool(body.get("use_llm", True)),
+                revision=body.get("revision"),
             )
             return JSONResponse(res)
         except Exception as exc:
@@ -332,18 +358,44 @@ def create_studio_app(
             wf_id = request.path_params["workflow_id"]
             version = int(request.path_params["version"])
             body = await _json_body(request) if await request.body() else {}
-            device = body.get("device") or None
-            on_divergence = str(body.get("on_divergence") or "stop")
-            if on_divergence not in {"stop", "recover"}:
-                raise ControlPlaneError("BAD_REQUEST", "on_divergence must be 'stop' or 'recover'")
-            params = body.get("params") or {}
-            # Verify workflow exists & validates before spawning task
             wf = cp.get_workflow(wf_id, version)
             if not wf["validation"]["valid"]:
                 raise ControlPlaneError(
                     "VALIDATION_FAILED",
                     "工作流静态校验未通过：" + "; ".join(wf["validation"]["errors"]),
                 )
+            is_risky = "broker_inspection" in wf["capabilities"] or any(
+                node["node_kind"] == "risk" for node in wf["nodes"]
+            )
+            if body.get("dry_run") is True:
+                return JSONResponse({
+                    "status": "DRY_RUN", "version": version, "revision": wf["revision"],
+                    "validation": wf["validation"], "live_trial_allowed": not is_risky,
+                })
+            if is_risky:
+                raise ControlPlaneError(
+                    "SIDE_EFFECT_GUARD", "券商或高风险工作流请通过专用 CLI 完成人工确认后执行", status_code=409,
+                )
+            device = body.get("device")
+            if not isinstance(device, str) or not device.strip():
+                raise ControlPlaneError("DEVICE_REQUIRED", "请选择一台在线设备")
+            _confirmed_operator(body)
+            if body.get("on_divergence", "stop") != "stop":
+                raise ControlPlaneError("BAD_REQUEST", "Studio 真机试跑遇到分歧会停止")
+            revision = _required_revision(body)
+            if revision != wf["revision"]:
+                raise ControlPlaneError("REVISION_CONFLICT", "工作流已变化，请重新审阅", status_code=409)
+            params = body.get("params") or {}
+            if not isinstance(params, dict):
+                raise ControlPlaneError("BAD_REQUEST", "params must be an object")
+            if not any(
+                info.get("serial") == device and info.get("state") == "device"
+                for info in await cp.list_devices()
+            ):
+                raise ControlPlaneError("DEVICE_UNAVAILABLE", "所选设备已离线或未经授权", status_code=409)
+            if device in running_devices:
+                raise ControlPlaneError("DEVICE_BUSY", "所选设备正在试跑", status_code=409)
+            running_devices.add(device)
             trial_id = uuid.uuid4().hex[:10]
             trials[trial_id] = {
                 "trial_id": trial_id,
@@ -361,12 +413,14 @@ def create_studio_app(
                         wf_id,
                         version=version,
                         device_serial=device,
-                        on_divergence=on_divergence,
+                        on_divergence="stop",
                         allow_draft=True,
                         params=params,
                         provider=provider,
                         model=model,
                         config_path=config_path,
+                        expected_revision=revision,
+                        studio_trial=True,
                     )
                     trials[trial_id].update(
                         {
@@ -385,9 +439,13 @@ def create_studio_app(
                             "finished_at": time.time(),
                         }
                     )
-                hub.publish("trial_finished", dict(trials[trial_id]))
+                finally:
+                    running_devices.discard(device)
+                    hub.publish("trial_finished", dict(trials[trial_id]))
 
-            asyncio.create_task(_runner())
+            task = asyncio.create_task(_runner())
+            trial_tasks.add(task)
+            task.add_done_callback(trial_tasks.discard)
             return JSONResponse(trials[trial_id], status_code=202)
         except Exception as exc:
             return _handle_error(exc)
@@ -452,6 +510,8 @@ def create_studio_app(
 
     async def serve_spa(request: Request) -> Response:
         rel = request.path_params.get("full_path", "").lstrip("/")
+        if rel.startswith("api/"):
+            return JSONResponse({"error": "NOT_FOUND"}, status_code=404)
         if rel:
             candidate = (ui_dir / rel).resolve()
             if str(candidate).startswith(str(ui_dir.resolve()) + "/") and candidate.is_file():
@@ -490,7 +550,37 @@ def create_studio_app(
         Route("/{full_path:path}", serve_spa, methods=["GET"]),
     ]
 
-    app = Starlette(routes=routes)
+    @asynccontextmanager
+    async def lifespan(app: Starlette):
+        def snapshot() -> dict[Path, int]:
+            return {
+                path: path.stat().st_mtime_ns
+                for pattern in ("*/active.json", "*/versions/*/workflow.json")
+                for path in cp.root.glob(pattern)
+                if path.is_file()
+            }
+
+        async def watch_registry(previous: dict[Path, int]) -> None:
+            while True:
+                await asyncio.sleep(1)
+                try:
+                    current = await asyncio.to_thread(snapshot)
+                except FileNotFoundError:
+                    continue
+                if current != previous:
+                    previous = current
+                    hub.publish("registry_updated", {})
+
+        watcher = asyncio.create_task(watch_registry(await asyncio.to_thread(snapshot)))
+        try:
+            yield
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            if trial_tasks:
+                await asyncio.gather(*trial_tasks, return_exceptions=True)
+
+    app = Starlette(routes=routes, lifespan=lifespan)
     app.state.startup_token = token
     app.state.control_plane = cp
     app.state.event_hub = hub
@@ -527,4 +617,4 @@ def run_studio_server(
             "💡 Linux 云沙箱提示：在 WebIDE（VS Code）的 Ports 面板转发该端口即可在 Windows 浏览器访问。",
             flush=True,
         )
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=port, log_level="info", access_log=False)

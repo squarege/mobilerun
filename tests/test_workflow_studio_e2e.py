@@ -280,14 +280,17 @@ def test_studio_http_control_plane_agent_guardrails_publish_and_rollback_e2e(tmp
     # 3. Publish v1, then confirm v1 is immutable
     pub1 = client.post(
         "/api/workflows/logistics-waybill-check/versions/1/publish",
-        json={"review_note": "首版上线", "actor": "tester"},
+        json={"review_note": "首版上线", "actor": "tester", "confirm": True, "revision": wf_v1["revision"]},
     )
     assert pub1.status_code == 200
     assert pub1.json()["is_active"] is True
 
     mutate_active = client.post(
         "/api/workflows/logistics-waybill-check/versions/1/patch",
-        json={"operations": [{"op": "update_step", "index": 3, "fields": {"timeout_s": 20}}]},
+        json={
+            "operations": [{"op": "update_step", "index": 3, "fields": {"timeout_s": 20}}],
+            "revision": pub1.json()["revision"],
+        },
     )
     assert mutate_active.status_code == 409
     assert mutate_active.json()["error"] == "IMMUTABLE_VERSION"
@@ -317,7 +320,7 @@ def test_studio_http_control_plane_agent_guardrails_publish_and_rollback_e2e(tmp
     # Apply the previewed patch
     applied = client.post(
         "/api/workflows/logistics-waybill-check/versions/2/patch",
-        json={"operations": prop["operations"], "actor": "agent", "rationale": prop["rationale"]},
+        json={"operations": prop["operations"], "actor": "agent", "rationale": prop["rationale"], "revision": prop["revision"]},
     )
     assert applied.status_code == 200
     assert "待取件" in applied.json()["workflow"]["nodes"][3]["expected_values"]
@@ -351,9 +354,10 @@ def test_studio_http_control_plane_agent_guardrails_publish_and_rollback_e2e(tmp
     assert direct_agent_pub.status_code == 403
 
     # Add an irreversible step and verify retry patch is blocked
-    client.post(
+    risky_patch = client.post(
         "/api/workflows/logistics-waybill-check/versions/2/patch",
         json={
+            "revision": applied.json()["workflow"]["revision"],
             "operations": [
                 {
                     "op": "insert_step",
@@ -380,14 +384,14 @@ def test_studio_http_control_plane_agent_guardrails_publish_and_rollback_e2e(tmp
     # 8. Human publishes v2, then atomically rolls back to v1
     pub2 = client.post(
         "/api/workflows/logistics-waybill-check/versions/2/publish",
-        json={"review_note": "已验证待取件", "actor": "tester"},
+        json={"review_note": "已验证待取件", "actor": "tester", "confirm": True, "revision": risky_patch.json()["workflow"]["revision"]},
     )
     assert pub2.status_code == 200
     assert pub2.json()["active_version"] == 2
 
     rb = client.post(
         "/api/workflows/logistics-waybill-check/rollback",
-        json={"target_version": 1, "reason": "回退验证", "actor": "tester"},
+        json={"target_version": 1, "reason": "回退验证", "actor": "tester", "confirm": True},
     )
     assert rb.status_code == 200
     assert rb.json()["active_version"] == 1
@@ -398,8 +402,13 @@ def test_cli_draft_and_rollback_share_identical_control_plane(tmp_path):
     root = tmp_path / "workflows"
     app = create_studio_app(root, startup_token="")
     client = TestClient(app)
-    client.post("/api/workflows", json={"id": "cli-parity", "template": "logistics_demo"})
-    client.post("/api/workflows/cli-parity/versions/1/publish", json={"actor": "tester"})
+    source = client.post(
+        "/api/workflows", json={"id": "cli-parity", "template": "logistics_demo"},
+    ).json()
+    assert client.post(
+        "/api/workflows/cli-parity/versions/1/publish",
+        json={"confirm": True, "revision": source["revision"]},
+    ).status_code == 200
 
     runner = CliRunner()
     c_draft = runner.invoke(workflow_cli, ["--root", str(root), "draft", "create", "cli-parity"])
@@ -434,3 +443,188 @@ def test_cli_draft_and_rollback_share_identical_control_plane(tmp_path):
     )
     assert c_rb.exit_code == 0, c_rb.output
     assert json.loads(c_rb.output)["active_version"] == 1
+
+
+def test_scoped_assertion_requires_measurable_boundaries_and_same_record():
+    header = _node("查询结果", 100, f"{PKG}:id/section_result_header")
+    history = _node("历史归档", 700, f"{PKG}:id/section_history_divider")
+    item_id = f"{PKG}:id/waybill"
+    status_id = f"{PKG}:id/tv_status"
+    action = _logistics_assertion(target_key="DEMO-A", item_selector={"resource_id": item_id})
+    state = {
+        "phone_state": {"package": PKG},
+        "nodes": [
+            header, history, _node("DEMO-A", 280, item_id),
+            _node("DEMO-B", 360, item_id), _node("已签收", 360, status_id),
+        ],
+    }
+    assert evaluate_scoped_assertion(action, state).failure_code == "NOT_FOUND"
+    state["nodes"] = [
+        header, {**history, "bounds": {}}, _node("DEMO-A", 840, item_id),
+        _node("已签收", 840, status_id),
+    ]
+    assert not evaluate_scoped_assertion(action, state).passed
+
+
+def test_wrong_page_never_refreshes_even_if_selector_matches(monkeypatch):
+    state = {
+        "phone_state": {"package": "com.example.other"},
+        "nodes": [_node("Refresh", 200, "refresh")],
+    }
+    driver = SimpleNamespace(tap=AsyncMock())
+    monkeypatch.setattr(MacroPlayer, "_initialize_driver", AsyncMock(return_value=driver))
+    player = MacroPlayer()
+    action = _logistics_assertion(
+        max_refreshes=1, refresh_selector={"resource_id": "refresh"}, refresh_settle_s=0,
+    )
+    assert not asyncio.run(player.replay_action(action, current_state=state))
+    driver.tap.assert_not_awaited()
+
+
+def test_studio_refuses_rollback_to_draft_and_rejects_stale_patch(tmp_path):
+    app = create_studio_app(tmp_path, startup_token="")
+    with TestClient(app) as client:
+        workflows = "/api/workflows"
+        item = f"{workflows}/review-demo"
+        created = client.post(workflows, json={"id": "review-demo", "template": "logistics_demo"})
+        assert created.status_code == 201
+        assert client.post(
+            f"{item}/versions/1/publish",
+            json={"review_note": "reviewed", "confirm": True, "revision": created.json()["revision"]},
+        ).status_code == 200
+        draft = client.post(f"{item}/drafts").json()
+        assert client.post(f"{item}/rollback", json={"target_version": 2, "confirm": True}).status_code == 409
+        assert client.get(item, params={"version": 1}).json()["is_active"]
+        original = draft["revision"]
+        patch = f"{item}/versions/2/patch"
+        move = [{"op": "move_step", "from_index": 0, "to_index": 1}]
+        result = client.post(patch, json={"operations": move, "revision": original})
+        assert result.status_code == 200
+        assert result.json()["diff"]["has_changes"]
+        edit = [{"op": "update_step", "index": 0, "fields": {"label": "previously reviewed"}}]
+        assert client.post(patch, json={"operations": edit, "revision": original}).status_code == 409
+
+
+def test_studio_never_dispatches_high_risk_or_duplicate_trials(tmp_path):
+    import threading
+
+    app = create_studio_app(tmp_path, startup_token="")
+    registry = app.state.control_plane.registry
+    app.state.control_plane.list_devices = AsyncMock(
+        return_value=[{"serial": "test-device", "state": "device"}],
+    )
+    entered = threading.Event()
+    released = threading.Event()
+
+    async def run_fixture(*args, **kwargs):
+        from mobilerun.macro.contracts import RunResult
+
+        entered.set()
+        await asyncio.to_thread(released.wait, 4)
+        return RunResult(status="MACRO_SUCCESS")
+
+    registry.run = AsyncMock(side_effect=run_fixture)
+    with TestClient(app) as client:
+        base = "/api/workflows"
+
+        def create_and_trial(name, action):
+            assert client.post(base, json={
+                "id": name, "steps": [{**action, "pre_state": {}}],
+            }).status_code == 201
+            return f"{base}/{name}/versions/1/trial"
+
+        risky = create_and_trial("risk-demo", {
+            "action_type": "tap", "x": 10, "y": 10, "side_effect": "irreversible",
+        })
+        ordinary = create_and_trial("ordinary-demo", {"action_type": "wait", "duration": 1})
+        try:
+            revision = client.get(f"{base}/ordinary-demo").json()["revision"]
+            launch = {"device": "test-device", "confirm": True, "revision": revision}
+            assert client.post(risky, json=launch).status_code == 409
+            assert client.post(ordinary, json={"confirm": True}).status_code == 400
+            assert client.post(ordinary, json=launch).status_code == 202
+            assert entered.wait(1)
+            assert client.post(ordinary, json=launch).status_code == 409
+            assert registry.run.await_count == 1
+        finally:
+            released.set()
+
+
+def test_broker_status_uncertainty_preserves_unknown_outcome_without_recovery(monkeypatch, tmp_path):
+    state = {"nodes": [_node("柜台清算中", 150, "notice")]}
+    driver = SimpleNamespace(tap=AsyncMock(return_value=True))
+    monkeypatch.setattr(MacroPlayer, "_initialize_driver", AsyncMock(return_value=driver))
+    monkeypatch.setattr(MacroPlayer, "get_current_state_snapshot", AsyncMock(return_value=state))
+    recovery = AsyncMock()
+    player = MacroPlayer(
+        action_set=resolve_capabilities(["broker_inspection"]),
+        delay_between_actions=0, on_mismatch="recover", recovery_runner=recovery,
+        journal_path=str(tmp_path / "journal.jsonl"),
+    )
+    macro = {
+        "macro_schema_version": MACRO_SCHEMA_VERSION,
+        "actions": [
+            {"action_type": "tap", "x": 10, "y": 10, "pre_state": {}, "side_effect": "irreversible"},
+            {
+                "action_type": "verify_order_status",
+                "pre_state": {},
+                "phase": "pending",
+                "status_texts": ["已申报"],
+                "refresh_retries": 0,
+            },
+            {"action_type": "tap", "x": 20, "y": 20, "pre_state": {}},
+        ],
+    }
+    result = asyncio.run(player.replay_macro_result(macro))
+    assert result.status == "UNKNOWN_OUTCOME"
+    assert result.details["manual_review_required"] is True
+    assert "清算" in result.failure_reason
+    recovery.assert_not_awaited()
+    driver.tap.assert_awaited_once()
+    assert any(
+        json.loads(line)["event"] == "manual_review_required"
+        for line in (tmp_path / "journal.jsonl").read_text().splitlines()
+    )
+
+
+def test_independent_cli_draft_is_announced_on_studio_sse(tmp_path):
+    import socket
+    import sys
+
+    import httpx
+    import uvicorn
+
+    async def exercise():
+        app = create_studio_app(tmp_path, startup_token="")
+        app.state.control_plane.create_workflow("test-sse")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
+            serving = asyncio.create_task(server.serve(sockets=[listener]))
+            try:
+                async with asyncio.timeout(5):
+                    while not server.started:
+                        await asyncio.sleep(.025)
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{listener.getsockname()[1]}") as client:
+                    async with client.stream("GET", "/api/events") as stream:
+                        lines = stream.aiter_lines()
+                        assert await anext(lines) == "event: ready"
+                        command = await asyncio.create_subprocess_exec(
+                            sys.executable, "-c", "from mobilerun.cli.main import cli; cli()",
+                            "workflow", "--root", str(tmp_path), "draft", "create", "test-sse",
+                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                        )
+                        stdout, stderr = await command.communicate()
+                        assert command.returncode == 0, stderr.decode()
+                        assert json.loads(stdout)["version"] == 2
+                        async with asyncio.timeout(4):
+                            async for line in lines:
+                                if line == "event: registry_updated":
+                                    break
+                            else:
+                                raise AssertionError("SSE stream ended before the CLI update")
+            finally:
+                server.should_exit = True
+                await serving
+
+    asyncio.run(exercise())

@@ -26,13 +26,14 @@ interface RightDrawerProps {
   diff: SemanticDiff | null;
   runs: RunSummary[];
   activeRun: RunDetail | null;
+  matchingRun: RunDetail | null;
   drawerTab: "agent" | "inspector" | "review";
   setDrawerTab: (tab: "agent" | "inspector" | "review") => void;
   chatItems: ChatItem[];
   onSendAgentPrompt: (prompt: string) => Promise<void>;
   onApplyProposal: (chatId: string, proposal: AgentProposalResponse) => Promise<void>;
   onDiscardProposal: (chatId: string) => void;
-  onPatchStep: (operations: PatchOperation[], rationale: string) => Promise<void>;
+  onPatchStep: (operations: PatchOperation[], rationale: string) => Promise<boolean>;
   onSelectRun: (runId: string) => Promise<void>;
   busy: boolean;
 }
@@ -43,6 +44,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   diff,
   runs,
   activeRun,
+  matchingRun,
   drawerTab,
   setDrawerTab,
   chatItems,
@@ -148,8 +150,8 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   };
 
   const activeStepEvidence =
-    activeRun && selectedStepIndex != null
-      ? activeRun.steps.find((s) => s.index === selectedStepIndex)
+    matchingRun && selectedStepIndex != null
+      ? matchingRun.steps.find((s) => s.index === selectedStepIndex)
       : undefined;
 
   return (
@@ -548,8 +550,8 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                         {c.title}
                       </div>
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <span className={`pill ${c.base.passed ? "assert" : "risk"}`}>
-                          v{simResult.base_version}: {c.base.failure_code}
+                        <span className={`pill ${c.base?.passed ? "assert" : "risk"}`}>
+                          v{simResult.base_version}: {c.base?.failure_code || "无对应断言"}
                         </span>
                         <span className={`pill ${c.target.passed ? "assert" : "risk"}`}>
                           v{simResult.target_version}: {c.target.failure_code}
@@ -583,6 +585,12 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                   </select>
                 </div>
 
+                {activeRun && !matchingRun && (
+                  <div className="banner amber">
+                    这次运行对应其他版本或修订，已隐藏画布步骤标记。
+                  </div>
+                )}
+
                 {activeStepEvidence && workflow && activeRun && (
                   <div
                     className={`banner ${
@@ -607,20 +615,8 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                         实测值：<code>{activeStepEvidence.observed_value}</code>
                       </div>
                     )}
-                    {activeStepEvidence.repair_suggestion && isDraft && (
-                      <button
-                        type="button"
-                        className="btn sm success"
-                        style={{ marginTop: 8 }}
-                        onClick={() =>
-                          onPatchStep(
-                            activeStepEvidence.repair_suggestion!.operations,
-                            activeStepEvidence.repair_suggestion!.summary
-                          )
-                        }
-                      >
-                        ✨ {activeStepEvidence.repair_suggestion.summary}
-                      </button>
+                    {activeStepEvidence.failure_code === "VALUE_MISMATCH" && (
+                      <div style={{ marginTop: 4 }}>请先核对实测值和业务状态，再决定是否调整允许集合。</div>
                     )}
                     {Object.entries(activeStepEvidence.screenshots || {}).map(([phase, rel]) => (
                       <div key={phase} style={{ marginTop: 8 }}>

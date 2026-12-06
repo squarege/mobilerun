@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
+import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
+
+from filelock import FileLock, Timeout
 
 from mobilerun.capabilities import resolve_capabilities, workflow_capability_names
-from mobilerun.macro.action_spec import action_name
+from mobilerun.macro.action_spec import action_name, is_high_risk_action
 from mobilerun.macro.contracts import RunResult
 from mobilerun.macro.recovery_context import redact, step_intent
 from mobilerun.macro.replay import MacroPlayer
@@ -27,6 +32,12 @@ from mobilerun.workflow.run_paths import (
 )
 
 _SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+
+
+class RevisionConflict(ValueError):
+    """The workflow definition has changed since the operator reviewed it."""
+
+
 @dataclass(frozen=True)
 class ValidationReport:
     workflow_id: str
@@ -135,20 +146,29 @@ class WorkflowRegistry:
         metadata = self.inspect(workflow_id, version)
         version = int(metadata["version"])
         macro_path = Path(metadata["macro_path"])
-        errors: list[str] = []
-        warnings: list[str] = []
         try:
             macro = json.loads(macro_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             return ValidationReport(workflow_id, version, False, [str(exc)], [], 0)
 
+        return self.validate_definition(workflow_id, metadata, macro)
+
+    def validate_definition(
+        self, workflow_id: str, metadata: Dict[str, Any], macro: Dict[str, Any]
+    ) -> ValidationReport:
+        """Validate the same workflow definition before editing, publishing, or running it."""
+        version = int(metadata["version"])
+        errors: list[str] = []
+        warnings: list[str] = []
         try:
             action_specs = resolve_capabilities(workflow_capability_names(workflow_id, metadata)).actions
         except ValueError as exc:
             return ValidationReport(workflow_id, version, False, [str(exc)], [], 0)
 
         completion_check = metadata.get("completion_check") or {}
-        if completion_check and completion_check.get("type") not in {
+        if not isinstance(completion_check, dict):
+            errors.append("completion_check must be an object")
+        elif completion_check and completion_check.get("type") not in {
             "ui_selector_exists",
             "package",
         }:
@@ -173,6 +193,15 @@ class WorkflowRegistry:
                 for field in spec.required_fields:
                     if not action.get(field):
                         errors.append(f"step {index}: {action_type} requires {field}")
+            if action_type == "assert_scoped_field":
+                op = action.get("expect_op") or "wildcard_in_set"
+                if op not in ("wildcard_in_set", "in_set", "equals", "contains", "regex", "number_range"):
+                    errors.append(f"step {index}: unsupported assertion operation {op!r}")
+                elif op == "number_range":
+                    if action.get("min_value") is None and action.get("max_value") is None:
+                        errors.append(f"step {index}: number_range requires at least one bound")
+                elif not (action.get("expected_values") or action.get("status_texts")):
+                    errors.append(f"step {index}: assert_scoped_field requires expected_values")
             if "pre_state" not in action:
                 errors.append(f"step {index}: missing pre_state")
             elif not isinstance(action["pre_state"], dict):
@@ -191,20 +220,75 @@ class WorkflowRegistry:
             action_count=len(actions),
         )
 
-    def activate(self, workflow_id: str, *, version: int) -> Dict[str, Any]:
-        report = self.validate(workflow_id, version)
-        if not report.valid:
-            raise ValueError("workflow validation failed: " + "; ".join(report.errors))
-        workflow_dir = self._workflow_dir(workflow_id)
-        version_dir = self._version_dir(workflow_id, version)
-        metadata = self._read_json(version_dir / "workflow.json")
-        metadata["status"] = "active"
-        self._write_json(version_dir / "workflow.json", metadata)
-        active_path = workflow_dir / "active.json"
-        temporary = active_path.with_suffix(".tmp")
-        self._write_json(temporary, {"workflow_id": workflow_id, "version": version})
-        temporary.replace(active_path)
-        return metadata
+    def activate(
+        self, workflow_id: str, *, version: int, review_note: str = "",
+        actor: str = "cli-operator", revision: str | None = None,
+    ) -> Dict[str, Any]:
+        """Validate, record the operator's review, and advance the active pointer."""
+        with self.edit_lock(workflow_id):
+            metadata = self.inspect(workflow_id, version)
+            macro_path = Path(metadata.pop("macro_path"))
+            macro = self._read_json(macro_path)
+            if revision is not None and revision != self.definition_revision(metadata, macro):
+                raise RevisionConflict("工作流已变化，请刷新并重新审阅")
+            report = self.validate_definition(workflow_id, metadata, macro)
+            if not report.valid:
+                raise ValueError("workflow validation failed: " + "; ".join(report.errors))
+            if metadata.get("status") != "active":
+                metadata.update(
+                    status="active", review_note=review_note, published_at=time.time(), published_by=actor,
+                )
+                self._write_json(macro_path.with_name("workflow.json"), metadata)
+            self.set_active_pointer(workflow_id, version)
+            self.append_governance_event(
+                workflow_id, {"event": "publish", "version": version, "actor": actor, "note": review_note},
+            )
+            return metadata
+
+    def set_active_pointer(self, workflow_id: str, version: int) -> None:
+        """Replace the active pointer while the caller holds the workflow edit lock."""
+        self._write_json(
+            self._workflow_dir(workflow_id) / "active.json",
+            {"workflow_id": workflow_id, "version": version},
+        )
+
+    def append_governance_event(self, workflow_id: str, entry: Dict[str, Any]) -> None:
+        """Append a publication or rollback decision to the local audit log."""
+        with (self._workflow_dir(workflow_id) / "governance.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": time.time(), **entry}, ensure_ascii=False) + "\n")
+
+    def edit_lock(self, workflow_id: str) -> FileLock:
+        """Serialize authoring changes made by Studio and independent CLI processes."""
+        self._check_id(workflow_id)
+        lock_dir = self.root / ".locks"
+        lock_dir.mkdir(exist_ok=True)
+        return FileLock(str(lock_dir / f"{workflow_id}.lock"), timeout=5)
+
+    @contextmanager
+    def _device_lease(self, serial: str | None) -> Iterator[bool]:
+        if serial is None:
+            yield True
+            return
+        key = hashlib.sha256(serial.encode()).hexdigest()
+        lock_dir = self.root / ".locks"
+        lock_dir.mkdir(exist_ok=True)
+        lease = FileLock(str(lock_dir / f"device-{key}.lock"))
+        try:
+            lease.acquire(timeout=0)
+        except Timeout:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            lease.release()
+
+    @staticmethod
+    def definition_revision(metadata: Dict[str, Any], macro: Dict[str, Any]) -> str:
+        definition = {key: value for key, value in metadata.items() if key != "macro_path"}
+        return hashlib.sha256(
+            json.dumps([definition, macro], sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()
 
     def create_repaired_draft(
         self,
@@ -279,10 +363,17 @@ class WorkflowRegistry:
         model: Optional[str] = None,
         config_path: Optional[str] = None,
         run_id: Optional[str] = None,
+        expected_revision: str | None = None,
+        studio_trial: bool = False,
     ) -> RunResult:
         if run_id is not None and not _SAFE_ID.fullmatch(run_id):
             raise ValueError("Invalid run ID.")
-        metadata = self.inspect(workflow_id, version)
+        with self.edit_lock(workflow_id):
+            metadata = self.inspect(workflow_id, version)
+            macro = self._read_json(Path(metadata["macro_path"]))
+        revision = self.definition_revision(metadata, macro)
+        if expected_revision is not None and revision != expected_revision:
+            return RunResult(status="BLOCKED", failure_reason="工作流已变化，请重新检查后试跑")
         if metadata.get("status") != "active":
             if allow_draft and version is not None:
                 pass
@@ -294,14 +385,13 @@ class WorkflowRegistry:
                         "with allow_draft for a validation run"
                     ),
                 )
-        report = self.validate(workflow_id, int(metadata["version"]))
+        report = self.validate_definition(workflow_id, metadata, macro)
         if not report.valid:
             return RunResult(
                 status="FAILED",
                 total_steps=report.action_count,
                 failure_reason="workflow validation failed: " + "; ".join(report.errors),
             )
-        macro = json.loads(Path(metadata["macro_path"]).read_text(encoding="utf-8"))
         try:
             params = self._resolve_params(metadata.get("parameters") or {}, params or {})
         except ValueError as exc:
@@ -309,183 +399,192 @@ class WorkflowRegistry:
         macro["actions"] = self.render_actions(macro.get("actions", []), params)
         capability_names = workflow_capability_names(workflow_id, metadata)
         action_set = resolve_capabilities(capability_names)
+        if studio_trial and (
+            "broker_inspection" in capability_names
+            or any(is_high_risk_action(action, action_set.actions) for action in macro["actions"])
+        ):
+            return RunResult(status="BLOCKED", failure_reason="Studio 不执行券商或高风险工作流")
         first_action_type = (macro.get("actions") or [{}])[0].get("action_type")
         last_action_type = (macro.get("actions") or [{}])[-1].get("action_type")
 
-        workflow_dir = self._workflow_dir(workflow_id)
-        runs_dir = workflow_dir / "runs"
-        started_at = time.time()
-        reserved = run_id is not None
-        if run_id is not None:
-            run_dir = find_run_dir(runs_dir, run_id)
-            if run_dir is None or not (run_dir / "console.log").is_file():
-                raise ValueError(f"Run directory was not reserved for console logging: {run_id}")
-        else:
-            tz = INSPECTION_TZ if workflow_id == BROKER_WORKFLOW_ID else None
-            started = datetime.fromtimestamp(started_at, tz=tz)
-            run_id = f"{started:%Y-%m-%d_%H-%M-%S}_{uuid.uuid4().hex[:8]}"
-            if workflow_id == BROKER_WORKFLOW_ID:
-                runs_dir /= started.date().isoformat()
-            run_dir = runs_dir / run_id
-            run_dir.mkdir(parents=True, exist_ok=False)
-        log_details = {"console_log": str(run_dir / "console.log")} if reserved else {}
-        manifest = {
-            "run_id": run_id,
-            "workflow_id": workflow_id,
-            "workflow_version": int(metadata["version"]),
-            "capabilities": capability_names,
-            "device": device_serial,
-            "provider": provider,
-            "model": model,
-            "config_path": config_path,
-            "draft_validation": metadata.get("status") == "draft",
-            "parameters": {
-                key: value
-                for key, value in params.items()
-                if not any(token in key.lower() for token in ("secret", "password", "token", "key"))
-            },
-            "started_at": started_at,
-            "run_dir": str(run_dir),
-            "artifacts_dir": str(run_dir / "artifacts"),
-            **log_details,
-        }
-        # Claim a reserved directory once, before any device action.
-        try:
-            with (run_dir / "manifest.json").open("x", encoding="utf-8") as file:
-                json.dump(manifest, file, ensure_ascii=False, indent=2)
-                file.write("\n")
-        except FileExistsError as exc:
-            raise ValueError(f"Run directory has already been used: {run_dir}") from exc
-        policy = metadata.get("policy") or {}
-        player = MacroPlayer(
-            device_serial=device_serial,
-            action_set=action_set,
-            on_mismatch=on_divergence or policy.get("on_divergence", "stop"),
-            provider=provider,
-            model=model,
-            config_path=config_path,
-            recovery_runner=recovery_runner,
-            state_timeout=float(policy.get("state_timeout", 60)),
-            state_threshold=float(policy.get("state_threshold", 0.85)),
-            journal_path=str(run_dir / "journal.jsonl"),
-            artifacts_dir=str(run_dir / "artifacts"),
-            max_recoveries=int(policy.get("max_recoveries", 1)),
-            max_recovery_actions=int(policy.get("max_agent_actions_per_recovery", 20)),
-            max_recovery_seconds=float(policy.get("max_recovery_seconds", 300)),
-            app_package=(metadata.get("entry_check") or {}).get("package"),
-            recovery_memory_path=str(workflow_dir / "recovery" / "lessons.jsonl"),
-            workflow_context={
-                "id": workflow_id,
-                "name": metadata.get("name"),
-                "version": metadata["version"],
+        with self._device_lease(device_serial) as acquired:
+            if not acquired:
+                return RunResult(status="BLOCKED", failure_reason="设备正在执行另一个工作流")
+            workflow_dir = self._workflow_dir(workflow_id)
+            runs_dir = workflow_dir / "runs"
+            started_at = time.time()
+            reserved = run_id is not None
+            if run_id is not None:
+                run_dir = find_run_dir(runs_dir, run_id)
+                if run_dir is None or not (run_dir / "console.log").is_file():
+                    raise ValueError(f"Run directory was not reserved for console logging: {run_id}")
+            else:
+                tz = INSPECTION_TZ if workflow_id == BROKER_WORKFLOW_ID else None
+                started = datetime.fromtimestamp(started_at, tz=tz)
+                run_id = f"{started:%Y-%m-%d_%H-%M-%S}_{uuid.uuid4().hex[:8]}"
+                if workflow_id == BROKER_WORKFLOW_ID:
+                    runs_dir /= started.date().isoformat()
+                run_dir = runs_dir / run_id
+                run_dir.mkdir(parents=True, exist_ok=False)
+            log_details = {"console_log": str(run_dir / "console.log")} if reserved else {}
+            manifest = {
                 "run_id": run_id,
-                "entry_check": metadata.get("entry_check") or {},
-                "completion_check": metadata.get("completion_check") or {},
-                "parameters": manifest["parameters"],
-            },
-        )
-        if metadata.get("entry_check") and first_action_type != "start_app":
-            entry_ok, entry_reason = await self._check_completion(player, metadata["entry_check"])
-            if not entry_ok:
-                result = RunResult(
-                    status="BLOCKED",
-                    total_steps=len(macro.get("actions", [])),
-                    failure_reason=entry_reason,
-                )
-                await player.capture_interruption(result.status, result.failure_reason)
-                self._write_json(run_dir / "result.json", result.as_dict())
-                manifest.update(
-                    {
-                        "finished_at": time.time(),
-                        "status": result.status,
-                        "result_path": str(run_dir / "result.json"),
-                        "journal_path": str(run_dir / "journal.jsonl"),
-                    }
-                )
-                self._write_json(run_dir / "manifest.json", manifest)
-                result.details.update(
-                    {
-                        "run_id": run_id,
-                        "run_dir": str(run_dir),
-                        "manifest_path": str(run_dir / "manifest.json"),
-                        "report_path": str(run_dir / "report.html"),
-                        **log_details,
-                    }
-                )
-                return result
-        result = await player.replay_macro_result(macro)
-        if result.success and metadata.get("completion_check") and last_action_type != "stop_app":
-            ok, reason = await self._check_completion(player, metadata["completion_check"])
-            if not ok:
-                result.status = "FAILED"
-                result.failure_reason = reason
-                result.details["completion_check"] = "failed"
-        if not result.success:
-            await player.capture_interruption(result.status, result.failure_reason)
-        if player.last_divergence is not None:
-            journal_events = self._read_journal(Path(run_dir / "journal.jsonl"))
-            recovery_actions = [
-                event for event in journal_events if event.get("event") == "recovery_action"
-            ]
-            candidate_actions = self._candidate_repair_actions(recovery_actions)
-            self._write_json(
-                run_dir / "repair_proposal.json",
-                {
-                    "status": "pending_review",
-                    "workflow_id": workflow_id,
-                    "workflow_version": metadata["version"],
-                    "failed_step_index": player.last_divergence.get("step_index"),
-                    "divergence": player.last_divergence,
-                    "recovery_actions": recovery_actions,
-                    "candidate_actions": candidate_actions,
-                    "run_result": result.as_dict(),
-                    "journal": str(run_dir / "journal.jsonl"),
-                    "auto_publish": False,
-                    "review_note": (
-                        "Candidate actions were inferred from a bounded recovery trace. "
-                        "Review pre_state, side effects, and repeatability before importing."
-                    ),
+                "workflow_id": workflow_id,
+                "workflow_version": int(metadata["version"]),
+                "workflow_revision": revision,
+                "capabilities": capability_names,
+                "device": device_serial,
+                "provider": provider,
+                "model": model,
+                "config_path": config_path,
+                "draft_validation": metadata.get("status") == "draft",
+                "parameters": {
+                    key: value
+                    for key, value in params.items()
+                    if not any(token in key.lower() for token in ("secret", "password", "token", "key"))
                 },
-            )
-        if result.status == "RECOVERED_AND_RESUMED" and player.last_divergence is None:
-            self._write_json(
-                run_dir / "repair_proposal.json",
-                {
-                    "status": "pending_review",
-                    "workflow_id": workflow_id,
-                    "workflow_version": metadata["version"],
-                    "divergence": player.last_divergence,
-                    "run_result": result.as_dict(),
-                    "journal": str(run_dir / "journal.jsonl"),
-                    "auto_publish": False,
-                },
-            )
-        self._write_json(run_dir / "result.json", result.as_dict())
-        manifest.update(
-            {
-                "finished_at": time.time(),
-                "status": result.status,
-                "result_path": str(run_dir / "result.json"),
-                "journal_path": str(run_dir / "journal.jsonl"),
-            }
-        )
-        self._write_json(run_dir / "manifest.json", manifest)
-        result.details.update(
-            {
-                "run_id": run_id,
+                "started_at": started_at,
                 "run_dir": str(run_dir),
-                "manifest_path": str(run_dir / "manifest.json"),
-                "report_path": str(run_dir / "report.html"),
+                "artifacts_dir": str(run_dir / "artifacts"),
                 **log_details,
             }
-        )
-        self._write_json(run_dir / "result.json", result.as_dict())
-        try:
-            generate_report(run_dir, run_dir / "report.html")
-        except Exception as exc:
-            result.details["report_error"] = str(exc)
+            # Claim a reserved directory once, before any device action.
+            try:
+                with (run_dir / "manifest.json").open("x", encoding="utf-8") as file:
+                    json.dump(manifest, file, ensure_ascii=False, indent=2)
+                    file.write("\n")
+            except FileExistsError as exc:
+                raise ValueError(f"Run directory has already been used: {run_dir}") from exc
+            policy = metadata.get("policy") or {}
+            player = MacroPlayer(
+                device_serial=device_serial,
+                action_set=action_set,
+                on_mismatch=on_divergence or policy.get("on_divergence", "stop"),
+                provider=provider,
+                model=model,
+                config_path=config_path,
+                recovery_runner=recovery_runner,
+                state_timeout=float(policy.get("state_timeout", 60)),
+                state_threshold=float(policy.get("state_threshold", 0.85)),
+                journal_path=str(run_dir / "journal.jsonl"),
+                artifacts_dir=str(run_dir / "artifacts"),
+                max_recoveries=int(policy.get("max_recoveries", 1)),
+                max_recovery_actions=int(policy.get("max_agent_actions_per_recovery", 20)),
+                max_recovery_seconds=float(policy.get("max_recovery_seconds", 300)),
+                app_package=(metadata.get("entry_check") or {}).get("package"),
+                recovery_memory_path=str(workflow_dir / "recovery" / "lessons.jsonl"),
+                workflow_context={
+                    "id": workflow_id,
+                    "name": metadata.get("name"),
+                    "version": metadata["version"],
+                    "run_id": run_id,
+                    "entry_check": metadata.get("entry_check") or {},
+                    "completion_check": metadata.get("completion_check") or {},
+                    "parameters": manifest["parameters"],
+                },
+            )
+            if metadata.get("entry_check") and first_action_type != "start_app":
+                entry_ok, entry_reason = await self._check_completion(player, metadata["entry_check"])
+                if not entry_ok:
+                    result = RunResult(
+                        status="BLOCKED",
+                        total_steps=len(macro.get("actions", [])),
+                        failure_reason=entry_reason,
+                    )
+                    await player.capture_interruption(result.status, result.failure_reason)
+                    self._write_json(run_dir / "result.json", result.as_dict())
+                    manifest.update(
+                        {
+                            "finished_at": time.time(),
+                            "status": result.status,
+                            "result_path": str(run_dir / "result.json"),
+                            "journal_path": str(run_dir / "journal.jsonl"),
+                        }
+                    )
+                    self._write_json(run_dir / "manifest.json", manifest)
+                    result.details.update(
+                        {
+                            "run_id": run_id,
+                            "run_dir": str(run_dir),
+                            "manifest_path": str(run_dir / "manifest.json"),
+                            "report_path": str(run_dir / "report.html"),
+                            **log_details,
+                        }
+                    )
+                    return result
+            result = await player.replay_macro_result(macro)
+            if result.success and metadata.get("completion_check") and last_action_type != "stop_app":
+                ok, reason = await self._check_completion(player, metadata["completion_check"])
+                if not ok:
+                    result.status = "FAILED"
+                    result.failure_reason = reason
+                    result.details["completion_check"] = "failed"
+            if not result.success:
+                await player.capture_interruption(result.status, result.failure_reason)
+            if player.last_divergence is not None:
+                journal_events = self._read_journal(Path(run_dir / "journal.jsonl"))
+                recovery_actions = [
+                    event for event in journal_events if event.get("event") == "recovery_action"
+                ]
+                candidate_actions = self._candidate_repair_actions(recovery_actions)
+                self._write_json(
+                    run_dir / "repair_proposal.json",
+                    {
+                        "status": "pending_review",
+                        "workflow_id": workflow_id,
+                        "workflow_version": metadata["version"],
+                        "failed_step_index": player.last_divergence.get("step_index"),
+                        "divergence": player.last_divergence,
+                        "recovery_actions": recovery_actions,
+                        "candidate_actions": candidate_actions,
+                        "run_result": result.as_dict(),
+                        "journal": str(run_dir / "journal.jsonl"),
+                        "auto_publish": False,
+                        "review_note": (
+                            "Candidate actions were inferred from a bounded recovery trace. "
+                            "Review pre_state, side effects, and repeatability before importing."
+                        ),
+                    },
+                )
+            if result.status == "RECOVERED_AND_RESUMED" and player.last_divergence is None:
+                self._write_json(
+                    run_dir / "repair_proposal.json",
+                    {
+                        "status": "pending_review",
+                        "workflow_id": workflow_id,
+                        "workflow_version": metadata["version"],
+                        "divergence": player.last_divergence,
+                        "run_result": result.as_dict(),
+                        "journal": str(run_dir / "journal.jsonl"),
+                        "auto_publish": False,
+                    },
+                )
             self._write_json(run_dir / "result.json", result.as_dict())
-        return result
+            manifest.update(
+                {
+                    "finished_at": time.time(),
+                    "status": result.status,
+                    "result_path": str(run_dir / "result.json"),
+                    "journal_path": str(run_dir / "journal.jsonl"),
+                }
+            )
+            self._write_json(run_dir / "manifest.json", manifest)
+            result.details.update(
+                {
+                    "run_id": run_id,
+                    "run_dir": str(run_dir),
+                    "manifest_path": str(run_dir / "manifest.json"),
+                    "report_path": str(run_dir / "report.html"),
+                    **log_details,
+                }
+            )
+            self._write_json(run_dir / "result.json", result.as_dict())
+            try:
+                generate_report(run_dir, run_dir / "report.html")
+            except Exception as exc:
+                result.details["report_error"] = str(exc)
+                self._write_json(run_dir / "result.json", result.as_dict())
+            return result
 
     @staticmethod
     def _read_journal(path: Path) -> list[Dict[str, Any]]:
@@ -656,4 +755,13 @@ class WorkflowRegistry:
     @staticmethod
     def _write_json(path: Path, value: Dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+                stream.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)

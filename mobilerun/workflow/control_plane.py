@@ -11,20 +11,18 @@ from __future__ import annotations
 import copy
 import json
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from mobilerun.capabilities import resolve_capabilities, workflow_capability_names
-from mobilerun.macro.action_spec import action_name
-from mobilerun.macro.assertions import evaluate_scoped_assertion
+from mobilerun.macro.action_spec import action_name, is_high_risk_action
+from mobilerun.macro.assertions import AssertionVerdict, evaluate_scoped_assertion
 from mobilerun.macro.recovery_context import redact, step_intent
 from mobilerun.macro.state import MACRO_SCHEMA_VERSION
-from mobilerun.workflow.registry import WorkflowRegistry
+from mobilerun.workflow.registry import RevisionConflict, WorkflowRegistry
 from mobilerun.workflow.run_paths import find_run_dir, list_run_dirs
 
-_HIGH_RISK_VERBS = frozenset(
-    {"send", "submit", "purchase", "pay", "delete", "authorize", "confirm", "cancel_active_order"}
-)
 _ASSERT_ACTIONS = frozenset(
     {"assert_scoped_field", "verify_order_status", "verify_money_sum", "verify_nodes_text_equal"}
 )
@@ -44,18 +42,8 @@ class ControlPlaneError(ValueError):
         return {"error": self.code, "message": self.message}
 
 
-def _is_high_risk_action(action: Dict[str, Any], action_specs: Dict[str, Any]) -> bool:
-    if str(action.get("risk") or "").lower() == "high":
-        return True
-    if str(action.get("side_effect") or "").lower() == "irreversible":
-        return True
-    kind = action_name(action)
-    spec = action_specs.get(kind)
-    return bool(spec and spec.high_risk) or kind in _HIGH_RISK_VERBS
-
-
 def classify_node_kind(action: Dict[str, Any], action_specs: Dict[str, Any]) -> str:
-    if _is_high_risk_action(action, action_specs):
+    if is_high_risk_action(action, action_specs):
         return "risk"
     kind = action_name(action)
     if kind in _ASSERT_ACTIONS:
@@ -239,6 +227,7 @@ def _logistics_demo_template() -> Dict[str, Any]:
                 "timeout_s": 10,
                 "poll_s": 1.0,
                 "refresh_selector": {"resource_id": f"{pkg}:id/btn_refresh"},
+                "refresh_read_only": True,
                 "max_refreshes": 1,
                 "notes": "改允许值无需改代码；错页、旧单、多目标均阻断不误通过",
                 "recovery_notes": [],
@@ -273,7 +262,7 @@ class WorkflowControlPlane:
             return []
         active_v = self._active_version(workflow_id)
         items: List[Dict[str, Any]] = []
-        for path in sorted(versions_dir.iterdir()):
+        for path in sorted(versions_dir.iterdir(), key=lambda item: int(item.name) if item.name.isdigit() else -1):
             if not path.is_dir() or not path.name.isdigit():
                 continue
             wf_file = path / "workflow.json"
@@ -351,6 +340,7 @@ class WorkflowControlPlane:
             "name": meta.get("name") or workflow_id,
             "version": int(meta["version"]),
             "status": meta.get("status", "draft"),
+            "revision": self.registry.definition_revision(meta, macro),
             "is_active": int(meta["version"]) == active_v,
             "active_version": active_v,
             "latest_version": versions[-1]["version"],
@@ -454,6 +444,7 @@ class WorkflowControlPlane:
         }
         self.registry._write_json(version_dir / "macro.json", macro)
         self.registry._write_json(version_dir / "workflow.json", metadata)
+        self.registry._write_json(version_dir / "studio_baseline.json", {"metadata": metadata, "macro": macro})
         return self.get_workflow(workflow_id, 1)
 
     def create_draft(
@@ -496,8 +487,13 @@ class WorkflowControlPlane:
         )
         metadata.pop("review_note", None)
         metadata.pop("published_at", None)
+        metadata.pop("published_by", None)
         self.registry._write_json(version_dir / "macro.json", macro)
         self.registry._write_json(version_dir / "workflow.json", metadata)
+        self.registry._write_json(
+            version_dir / "studio_baseline.json",
+            {"metadata": {k: v for k, v in source.items() if k != "macro_path"}, "macro": macro},
+        )
         return self.get_workflow(workflow_id, next_v)
 
     def _apply_operations_in_memory(
@@ -517,6 +513,9 @@ class WorkflowControlPlane:
         actions: List[Dict[str, Any]] = list(new_macro.get("actions") or [])
         affected: set[int] = set()
 
+        for idx, action in enumerate(actions):
+            action.setdefault("step_id", f"idx_{idx}")
+
         for raw_op in operations:
             if not isinstance(raw_op, dict):
                 raise ControlPlaneError("INVALID_OP", "each patch operation must be an object")
@@ -530,7 +529,9 @@ class WorkflowControlPlane:
                 updates = raw_op.get("fields") or {}
                 if not isinstance(updates, dict) or not updates:
                     raise ControlPlaneError("INVALID_OP", "update_step requires non-empty fields")
-                was_high_risk = _is_high_risk_action(step, action_specs)
+                if "step_id" in updates:
+                    raise ControlPlaneError("FORBIDDEN_FIELD", "step_id cannot be modified")
+                was_high_risk = is_high_risk_action(step, action_specs)
                 if was_high_risk:
                     if updates.get("allow_retry") is True or int(updates.get("retries", 0) or 0) > 0:
                         raise ControlPlaneError(
@@ -571,12 +572,15 @@ class WorkflowControlPlane:
                         "UNSUPPORTED_ACTION",
                         f"unsupported action_type {kind!r} for enabled capabilities",
                     )
-                if _is_high_risk_action(step, action_specs) and (
+                if is_high_risk_action(step, action_specs) and (
                     step.get("allow_retry") is True or int(step.get("retries", 0) or 0) > 0
                 ):
                     raise ControlPlaneError(
                         "SIDE_EFFECT_GUARD", "高风险步骤严禁开启自动重试"
                     )
+                step.setdefault("step_id", uuid.uuid4().hex)
+                if any(item.get("step_id") == step["step_id"] for item in actions):
+                    raise ControlPlaneError("DUPLICATE_STEP_ID", "step_id must be unique within the workflow")
                 step.setdefault("pre_state", {"phone_state": {}, "nodes": []})
                 step.setdefault("intent", step.get("label") or step_intent(redact(step)))
                 step.setdefault("notes", "")
@@ -635,38 +639,7 @@ class WorkflowControlPlane:
     def _validate_in_memory(
         self, workflow_id: str, metadata: Dict[str, Any], macro: Dict[str, Any]
     ) -> Dict[str, Any]:
-        errors: List[str] = []
-        warnings: List[str] = []
-        cap_names = workflow_capability_names(workflow_id, metadata)
-        action_specs = resolve_capabilities(cap_names).actions
-        actions = macro.get("actions")
-        if not isinstance(actions, list) or not actions:
-            errors.append("macro must contain a non-empty actions list")
-            actions = []
-        for idx, action in enumerate(actions):
-            if not isinstance(action, dict):
-                errors.append(f"step {idx}: action must be an object")
-                continue
-            kind = action_name(action)
-            spec = action_specs.get(kind)
-            if spec is None:
-                errors.append(f"step {idx}: unsupported action type {kind!r}")
-            else:
-                for req in spec.required_fields:
-                    if not action.get(req):
-                        errors.append(f"step {idx}: {kind} requires {req}")
-            if kind == "assert_scoped_field" and not _expected_values_of(action) and action.get("expect_op") != "number_range":
-                errors.append(f"step {idx}: assert_scoped_field requires non-empty expected_values")
-            if "pre_state" not in action or not isinstance(action["pre_state"], dict):
-                errors.append(f"step {idx}: pre_state must be an object")
-            elif not (action["pre_state"].get("nodes") or action["pre_state"].get("phone_state")):
-                warnings.append(f"step {idx}: pre_state contains no matchable evidence")
-        return {
-            "valid": not errors,
-            "errors": errors,
-            "warnings": warnings,
-            "action_count": len(actions),
-        }
+        return self.registry.validate_definition(workflow_id, metadata, macro).as_dict()
 
     def preview_patch(
         self,
@@ -675,6 +648,7 @@ class WorkflowControlPlane:
         operations: List[Dict[str, Any]],
         *,
         actor: str = "tester",
+        revision: str | None = None,
     ) -> Dict[str, Any]:
         source = self.registry.inspect(workflow_id, version)
         if source.get("status") != "draft":
@@ -685,6 +659,9 @@ class WorkflowControlPlane:
             )
         macro = self.registry._read_json(Path(source["macro_path"]))
         meta_clean = {k: v for k, v in source.items() if k != "macro_path"}
+        current_revision = self.registry.definition_revision(meta_clean, macro)
+        if revision is not None and revision != current_revision:
+            raise ControlPlaneError("REVISION_CONFLICT", "草稿已变化，请刷新后重新预览", status_code=409)
         new_meta, new_macro, affected = self._apply_operations_in_memory(
             workflow_id, meta_clean, macro, operations
         )
@@ -706,6 +683,7 @@ class WorkflowControlPlane:
         )
         return {
             "actor": actor,
+            "revision": current_revision,
             "valid": validation["valid"],
             "validation": validation,
             "affected_indices": affected,
@@ -721,74 +699,85 @@ class WorkflowControlPlane:
         operations: List[Dict[str, Any]],
         *,
         actor: str = "tester",
+        revision: str | None = None,
         rationale: str = "",
     ) -> Dict[str, Any]:
-        source = self.registry.inspect(workflow_id, version)
-        if source.get("status") != "draft":
-            raise ControlPlaneError(
-                "IMMUTABLE_VERSION",
-                f"版本 v{version} 状态为 {source.get('status')!r}，已发布版本严格不可变，请先新建草稿。",
-                status_code=409,
+        """Apply a reviewed patch to the same version and revision."""
+        with self.registry.edit_lock(workflow_id):
+            source = self.registry.inspect(workflow_id, version)
+            if source.get("status") != "draft":
+                raise ControlPlaneError(
+                    "IMMUTABLE_VERSION",
+                    f"版本 v{version} 状态为 {source.get('status')!r}，已发布版本严格不可变，请先新建草稿。",
+                    status_code=409,
+                )
+            macro_path = Path(source["macro_path"])
+            wf_path = macro_path.with_name("workflow.json")
+            macro = self.registry._read_json(macro_path)
+            meta_clean = {k: v for k, v in source.items() if k != "macro_path"}
+            current_revision = self.registry.definition_revision(meta_clean, macro)
+            if revision is not None and revision != current_revision:
+                raise ControlPlaneError("REVISION_CONFLICT", "草稿已变化，请刷新后重新预览", status_code=409)
+            new_meta, new_macro, affected = self._apply_operations_in_memory(
+                workflow_id, meta_clean, macro, operations
             )
-        macro_path = Path(source["macro_path"])
-        wf_path = macro_path.with_name("workflow.json")
-        macro = self.registry._read_json(macro_path)
-        meta_clean = {k: v for k, v in source.items() if k != "macro_path"}
-        new_meta, new_macro, affected = self._apply_operations_in_memory(
-            workflow_id, meta_clean, macro, operations
-        )
-        validation = self._validate_in_memory(workflow_id, new_meta, new_macro)
-        if not validation["valid"]:
-            raise ControlPlaneError(
-                "VALIDATION_FAILED",
-                "草稿校验失败：" + "; ".join(validation["errors"]),
+            validation = self._validate_in_memory(workflow_id, new_meta, new_macro)
+            if not validation["valid"]:
+                raise ControlPlaneError(
+                    "VALIDATION_FAILED",
+                    "草稿校验失败：" + "; ".join(validation["errors"]),
+                )
+            history = list(new_meta.get("draft_history") or [])
+            history.append(
+                {
+                    "ts": time.time(),
+                    "actor": actor,
+                    "rationale": rationale or f"applied {len(operations)} patch operation(s)",
+                    "affected_indices": affected,
+                }
             )
-        history = list(new_meta.get("draft_history") or [])
-        history.append(
-            {
-                "ts": time.time(),
-                "actor": actor,
-                "rationale": rationale or f"applied {len(operations)} patch operation(s)",
+            new_meta["draft_history"] = history[-50:]
+            baseline = macro_path.with_name("studio_baseline.json")
+            if version == 1 and not baseline.exists():
+                self.registry._write_json(baseline, {"metadata": meta_clean, "macro": macro})
+            self.registry._write_json(macro_path, new_macro)
+            self.registry._write_json(wf_path, new_meta)
+            return {
+                "workflow": self.get_workflow(workflow_id, version),
                 "affected_indices": affected,
+                "diff": self.semantic_diff(workflow_id, version),
             }
-        )
-        new_meta["draft_history"] = history[-50:]
-        self.registry._write_json(macro_path, new_macro)
-        self.registry._write_json(wf_path, new_meta)
-        return {
-            "workflow": self.get_workflow(workflow_id, version),
-            "affected_indices": affected,
-            "diff": self.semantic_diff(workflow_id, version),
-        }
 
     def semantic_diff(
         self, workflow_id: str, version: int, base_version: Optional[int] = None
     ) -> Dict[str, Any]:
         target_meta = self.registry.inspect(workflow_id, version)
         target_macro = self.registry._read_json(Path(target_meta["macro_path"]))
-        resolved_base = base_version
-        if resolved_base is None:
-            parent = target_meta.get("parent_version")
-            active = self._active_version(workflow_id)
-            if parent and int(parent) != version:
-                resolved_base = int(parent)
-            elif active and active != version:
-                resolved_base = active
-            elif version > 1:
-                resolved_base = version - 1
-            else:
-                resolved_base = version
-        base_meta = self.registry.inspect(workflow_id, resolved_base)
-        base_macro = self.registry._read_json(Path(base_meta["macro_path"]))
+        base_meta, base_macro = self._comparison_base(workflow_id, target_meta, base_version)
         return self._compute_semantic_diff(
             workflow_id,
-            base_version=resolved_base,
+            base_version=int(base_meta["version"]),
             base_meta=base_meta,
             base_actions=base_macro.get("actions") or [],
             target_version=version,
             target_meta=target_meta,
             target_actions=target_macro.get("actions") or [],
         )
+
+    def _comparison_base(
+        self, workflow_id: str, target_meta: Dict[str, Any], base_version: int | None
+    ) -> tuple[Dict[str, Any], Dict[str, Any]]:
+        version = int(target_meta["version"])
+        if base_version is None:
+            baseline = Path(target_meta["macro_path"]).with_name("studio_baseline.json")
+            if baseline.is_file():
+                snapshot = self.registry._read_json(baseline)
+                return snapshot["metadata"], snapshot["macro"]
+            parent = target_meta.get("parent_version")
+            active = self._active_version(workflow_id)
+            base_version = int(parent or active or version)
+        meta = self.registry.inspect(workflow_id, base_version)
+        return meta, self.registry._read_json(Path(meta["macro_path"]))
 
     def _compute_semantic_diff(
         self,
@@ -815,6 +804,8 @@ class WorkflowControlPlane:
         summary_lines: List[str] = []
         step_statuses: Dict[int, str] = {}
 
+        base_order = {sid: idx for idx, sid in enumerate(key for key in base_by_id if key in target_by_id)}
+        target_order = {sid: idx for idx, sid in enumerate(key for key in target_by_id if key in base_by_id)}
         for idx, act in enumerate(target_actions):
             sid = str(act.get("step_id") or f"idx_{idx}")
             title = str(act.get("label") or act.get("intent") or action_name(act))
@@ -825,13 +816,18 @@ class WorkflowControlPlane:
                 changes.append({"index": idx, "step_id": sid, "change": "added", "summary": line})
                 continue
 
-            _, old_act = base_by_id[sid]
-            if redact(old_act) == redact(act):
+            old_idx, old_act = base_by_id[sid]
+            old_act = redact({**old_act, "step_id": sid})
+            act = redact({**act, "step_id": sid})
+            reordered = base_order[sid] != target_order[sid]
+            if old_act == act and not reordered:
                 step_statuses[idx] = "unchanged"
                 continue
 
             step_statuses[idx] = "modified"
             parts: List[str] = []
+            if reordered:
+                parts.append(f"顺序从第 {old_idx + 1} 步移至第 {idx + 1} 步")
 
             old_vals = _expected_values_of(old_act)
             new_vals = _expected_values_of(act)
@@ -868,8 +864,8 @@ class WorkflowControlPlane:
             guard_preserved = (
                 old_act.get("page_anchors") == act.get("page_anchors")
                 and old_act.get("scope") == act.get("scope")
-                and _is_high_risk_action(old_act, action_specs)
-                == _is_high_risk_action(act, action_specs)
+                and is_high_risk_action(old_act, action_specs)
+                == is_high_risk_action(act, action_specs)
             )
             tail = "；页面锚点、防旧单作用域与副作用边界均未变更" if guard_preserved else ""
             line = f"步骤 {idx + 1} [{title}]：{'，'.join(parts)}{tail}"
@@ -892,10 +888,13 @@ class WorkflowControlPlane:
                 summary_lines.append(line)
                 changes.append({"index": old_idx, "step_id": sid, "change": "removed", "summary": line})
 
-        if base_meta.get("name") != target_meta.get("name"):
-            summary_lines.append(
-                f"工作流名称：{base_meta.get('name')!r} → {target_meta.get('name')!r}"
-            )
+        for field, label in (
+            ("name", "工作流名称"), ("parameters", "参数定义"), ("policy", "执行策略"),
+            ("entry_check", "入口检查"), ("completion_check", "完成检查"),
+        ):
+            before, after = redact(base_meta.get(field)), redact(target_meta.get(field))
+            if before != after:
+                summary_lines.append(f"{label}：{before!r} → {after!r}")
 
         return {
             "workflow_id": workflow_id,
@@ -935,67 +934,66 @@ class WorkflowControlPlane:
                 f"步骤 {step_index + 1} ({kind}) 不是可模拟的断言节点",
             )
 
-        # Render default workflow parameters so placeholders like {{waybill_no}} resolve cleanly
-        default_params: Dict[str, Any] = {}
-        for p_name, p_spec in (target_meta.get("parameters") or {}).items():
-            if isinstance(p_spec, dict) and "default" in p_spec:
-                default_params[p_name] = p_spec["default"]
-            else:
-                default_params[p_name] = f"SAMPLE_{p_name}"
-
-        # Normalize verify_order_status into assert_scoped_field shape for deterministic simulation
-        def _as_eval_action(raw: Dict[str, Any]) -> Dict[str, Any]:
-            rendered = self.registry.render_actions([raw], default_params)[0]
-            if action_name(rendered) == "assert_scoped_field":
-                return rendered
-            pkg = ((rendered.get("pre_state") or {}).get("phone_state") or {}).get("package") or "com.app"
-            targets = _expected_values_of({"expected_values": rendered.get("target_texts")})
-            return {
-                "action_type": "assert_scoped_field",
-                "page_package": pkg,
-                "target_key": targets[0] if targets else "",
-                "cardinality": "topmost",
-                "expect_op": "wildcard_in_set",
-                "match_mode": rendered.get("match_mode", "contains"),
-                "expected_values": _expected_values_of(rendered),
+        def render_for_simulation(raw: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, Any]:
+            defaults = {
+                name: spec["default"] if isinstance(spec, dict) and "default" in spec else f"SAMPLE_{name}"
+                for name, spec in (meta.get("parameters") or {}).items()
             }
+            return self.registry.render_actions([raw], defaults)[0]
 
-        eval_target = _as_eval_action(action)
-        eval_base = eval_target
-        resolved_base = base_version
-        if resolved_base is None:
-            resolved_base = (
-                target_meta.get("parent_version")
-                or self._active_version(workflow_id)
-                or version
+        def evaluate(rendered: Dict[str, Any], state: Dict[str, Any] | None) -> AssertionVerdict:
+            if action_name(rendered) == "assert_scoped_field":
+                return evaluate_scoped_assertion(rendered, state)
+
+            from mobilerun.capabilities.broker_inspection.actions import observe_order_status
+
+            if not state or not state.get("nodes"):
+                return AssertionVerdict(False, "OBSERVATION_UNAVAILABLE", "UI observation unavailable")
+            expected, targets, target_nodes, matches, candidates = observe_order_status(rendered, state)
+            code = "PASS" if matches else "NOT_FOUND" if targets and not target_nodes else "VALUE_MISMATCH"
+            return AssertionVerdict(
+                bool(matches), code, f"Expected status: {expected!r}",
+                observed_value=" | ".join(matches or candidates) or None,
             )
-        try:
-            base_meta = self.registry.inspect(workflow_id, int(resolved_base))
-            base_actions = self.registry._read_json(Path(base_meta["macro_path"])).get("actions") or []
-            if 0 <= step_index < len(base_actions):
-                eval_base = _as_eval_action(base_actions[step_index])
-        except FileNotFoundError:
-            resolved_base = version
 
-        cases = custom_cases or self._build_default_sim_cases(eval_target)
+        eval_target = render_for_simulation(action, target_meta)
+        base_meta, base_macro = self._comparison_base(workflow_id, target_meta, base_version)
+        step_id = action.get("step_id") or f"idx_{step_index}"
+        base_action = next(
+            (
+                item for index, item in enumerate(base_macro.get("actions") or [])
+                if (item.get("step_id") or f"idx_{index}") == step_id and action_name(item) == kind
+            ),
+            None,
+        )
+        eval_base = render_for_simulation(base_action, base_meta) if base_action else None
+
+        fixture_action = eval_target
+        if kind == "verify_order_status":
+            targets = _expected_values_of({"expected_values": eval_target.get("target_texts")})
+            fixture_action = {
+                "target_key": targets[0] if targets else "",
+                "expected_values": _expected_values_of(eval_target),
+            }
+        cases = custom_cases or self._build_default_sim_cases(fixture_action)
         results: List[Dict[str, Any]] = []
         for case in cases:
             state = case.get("state")
-            r_base = evaluate_scoped_assertion(eval_base, state)
-            r_target = evaluate_scoped_assertion(eval_target, state)
+            r_base = evaluate(eval_base, state) if eval_base else None
+            r_target = evaluate(eval_target, state)
             results.append(
                 {
                     "id": case.get("id") or "case",
                     "tag": case.get("tag") or "自定义样例",
                     "title": case.get("title") or "",
-                    "base": r_base.as_dict(),
+                    "base": r_base.as_dict() if r_base else None,
                     "target": r_target.as_dict(),
-                    "behavior_changed": r_base.failure_code != r_target.failure_code,
+                    "behavior_changed": r_base is not None and r_base.failure_code != r_target.failure_code,
                 }
             )
         return {
             "workflow_id": workflow_id,
-            "base_version": int(resolved_base),
+            "base_version": int(base_meta["version"]),
             "target_version": version,
             "step_index": step_index,
             "cases": results,
@@ -1142,26 +1140,19 @@ class WorkflowControlPlane:
         *,
         review_note: str = "",
         actor: str = "tester",
+        revision: str | None = None,
     ) -> Dict[str, Any]:
+        """Publish a validated revision and record the operator's review."""
         if actor == "agent":
-            raise ControlPlaneError(
-                "HUMAN_ONLY_GATE",
-                "编写 Agent 无权发布工作流；必须由测试人员审阅后签核发布。",
-                status_code=403,
-            )
+            raise ControlPlaneError("HUMAN_ONLY_GATE", "工作流发布需要人工审阅", status_code=403)
         try:
-            activated = self.registry.activate(workflow_id, version=version)
+            self.registry.activate(
+                workflow_id, version=version, review_note=review_note, actor=actor, revision=revision,
+            )
+        except RevisionConflict as exc:
+            raise ControlPlaneError("REVISION_CONFLICT", str(exc), status_code=409) from exc
         except (ValueError, FileNotFoundError) as exc:
             raise ControlPlaneError("PUBLISH_FAILED", str(exc)) from exc
-        version_dir = self.registry._version_dir(workflow_id, version)
-        activated["review_note"] = review_note
-        activated["published_at"] = time.time()
-        activated["published_by"] = actor
-        self.registry._write_json(version_dir / "workflow.json", activated)
-        self._append_governance_log(
-            workflow_id,
-            {"event": "publish", "version": version, "actor": actor, "note": review_note},
-        )
         return self.get_workflow(workflow_id, version)
 
     def rollback(
@@ -1172,41 +1163,29 @@ class WorkflowControlPlane:
         reason: str = "",
         actor: str = "tester",
     ) -> Dict[str, Any]:
+        """Move the active pointer to a previously published, valid version."""
         if actor == "agent":
-            raise ControlPlaneError(
-                "HUMAN_ONLY_GATE",
-                "编写 Agent 无权回滚线上版本；必须由测试人员确认执行。",
-                status_code=403,
+            raise ControlPlaneError("HUMAN_ONLY_GATE", "工作流回滚需要人工确认", status_code=403)
+        with self.registry.edit_lock(workflow_id):
+            previous_active = self._active_version(workflow_id)
+            metadata = self.registry.inspect(workflow_id, target_version)
+            if metadata.get("status") != "active":
+                raise ControlPlaneError("UNPUBLISHED_VERSION", "只能回滚至已发布的版本", status_code=409)
+            report = self.registry.validate(workflow_id, target_version)
+            if not report.valid:
+                raise ControlPlaneError("VALIDATION_FAILED", "目标回滚版本校验未通过：" + "；".join(report.errors))
+            self.registry.set_active_pointer(workflow_id, target_version)
+            self.registry.append_governance_event(
+                workflow_id,
+                {
+                    "event": "rollback",
+                    "from_version": previous_active,
+                    "to_version": int(target_version),
+                    "actor": actor,
+                    "reason": reason,
+                },
             )
-        previous_active = self._active_version(workflow_id)
-        report = self.registry.validate(workflow_id, target_version)
-        if not report.valid:
-            raise ControlPlaneError(
-                "VALIDATION_FAILED",
-                f"目标回滚版本 v{target_version} 校验未通过：" + "; ".join(report.errors),
-            )
-        wf_dir = self.registry._workflow_dir(workflow_id)
-        active_path = wf_dir / "active.json"
-        tmp = active_path.with_suffix(".tmp")
-        self.registry._write_json(tmp, {"workflow_id": workflow_id, "version": int(target_version)})
-        tmp.replace(active_path)
-        self._append_governance_log(
-            workflow_id,
-            {
-                "event": "rollback",
-                "from_version": previous_active,
-                "to_version": int(target_version),
-                "actor": actor,
-                "reason": reason,
-            },
-        )
-        return self.get_workflow(workflow_id, target_version)
-
-    def _append_governance_log(self, workflow_id: str, entry: Dict[str, Any]) -> None:
-        log_path = self.registry._workflow_dir(workflow_id) / "governance.jsonl"
-        payload = {"ts": time.time(), **entry}
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            return self.get_workflow(workflow_id, target_version)
 
     def list_runs(self, workflow_id: str, *, limit: int = 20) -> List[Dict[str, Any]]:
         runs_dir = self.registry._workflow_dir(workflow_id) / "runs"
@@ -1274,7 +1253,6 @@ class WorkflowControlPlane:
                     "expected_values": None,
                     "screenshots": {},
                     "recovered": False,
-                    "repair_suggestion": None,
                 },
             )
             if et == "step":
@@ -1299,20 +1277,10 @@ class WorkflowControlPlane:
                 rec["reason"] = ev.get("reason")
                 rec["observed_value"] = ev.get("observed_value")
                 rec["expected_values"] = ev.get("expected_values")
-                if ev.get("failure_code") == "VALUE_MISMATCH" and ev.get("observed_value"):
-                    expected_now = list(ev.get("expected_values") or [])
-                    obs = str(ev["observed_value"])
-                    if obs not in expected_now:
-                        rec["repair_suggestion"] = {
-                            "summary": f"将实测值「{obs}」加入草稿允许集合",
-                            "operations": [
-                                {
-                                    "op": "update_step",
-                                    "index": idx,
-                                    "fields": {"expected_values": [*expected_now, obs]},
-                                }
-                            ],
-                        }
+            elif et == "manual_review_required":
+                rec["reason"] = ev.get("reason")
+                if ev.get("screenshot_path"):
+                    rec["screenshots"]["manual-review"] = ev["screenshot_path"]
             elif et == "order_status_verification":
                 rec["expected_values"] = ev.get("expected_statuses")
                 obs_list = ev.get("observed_statuses") or ev.get("observed_candidates") or []
@@ -1336,7 +1304,12 @@ class WorkflowControlPlane:
             raise ControlPlaneError("NOT_FOUND", f"run {run_id!r} not found", status_code=404)
         base = run_dir.resolve()
         candidate = (base / rel_path).resolve()
-        if not str(candidate).startswith(str(base) + "/") or not candidate.is_file():
+        screenshots = base / "artifacts" / "screenshots"
+        if (
+            not candidate.is_relative_to(screenshots)
+            or candidate.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}
+            or not candidate.is_file()
+        ):
             raise ControlPlaneError("NOT_FOUND", "artifact not found", status_code=404)
         return candidate
 

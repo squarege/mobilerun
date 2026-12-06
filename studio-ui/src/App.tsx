@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -53,6 +53,9 @@ export default function App() {
   const [activeRun, setActiveRun] = useState<RunDetail | null>(null);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [selectedDevice, setSelectedDevice] = useState<string>("");
+  const [trialDevice, setTrialDevice] = useState<string | null>(null);
+  const [trialId, setTrialId] = useState<string | null>(null);
+  const requestSequence = useRef(0);
 
   const [mode, setMode] = useState<"edit" | "run">("edit");
   const [drawerTab, setDrawerTab] = useState<"agent" | "inspector" | "review">("agent");
@@ -88,10 +91,10 @@ export default function App() {
   const refreshDevices = useCallback(async () => {
     try {
       const res = await api.listDevices();
-      const valid = res.devices.filter((d) => d.serial);
+      const valid = res.devices.filter((d) => d.serial && d.state === "device");
       setDevices(valid);
-      if (valid.length > 0 && !selectedDevice) {
-        setSelectedDevice(valid[0].serial);
+      if (!valid.some((device) => device.serial === selectedDevice)) {
+        setSelectedDevice("");
       }
     } catch {
       // Ignore transient device poll errors
@@ -99,26 +102,26 @@ export default function App() {
   }, [selectedDevice]);
 
   const loadWorkflowDetail = useCallback(async (wfId: string, version?: number) => {
+    const request = ++requestSequence.current;
     const [wfRes, runsRes] = await Promise.all([api.getWorkflow(wfId, version), api.listRuns(wfId)]);
+    if (requestSequence.current !== request) return;
     setWorkflow(wfRes);
     setRuns(runsRes.runs);
-    try {
-      const diffRes = await api.getDiff(wfId, wfRes.version);
-      setDiff(diffRes);
-    } catch {
-      setDiff(null);
-    }
-    if (runsRes.runs.length > 0) {
-      const detail = await api.getRunDetail(wfId, runsRes.runs[0].run_id).catch(() => null);
-      setActiveRun(detail);
-    } else {
-      setActiveRun(null);
-    }
+    setPreviewProposal((prev) => prev?.proposal.revision === wfRes.revision ? prev : null);
     setSelectedStepIndex((prev) => {
       if (prev != null && prev < wfRes.nodes.length) return prev;
       const assertIdx = wfRes.nodes.findIndex((n) => n.node_kind === "assert");
       return assertIdx >= 0 ? assertIdx : wfRes.nodes.length > 0 ? 0 : null;
     });
+    const [diffRes, detail] = await Promise.all([
+      api.getDiff(wfId, wfRes.version).catch(() => null),
+      runsRes.runs.length > 0
+        ? api.getRunDetail(wfId, runsRes.runs[0].run_id).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    if (requestSequence.current !== request) return;
+    setDiff(diffRes);
+    setActiveRun(detail);
   }, []);
 
   const refreshList = useCallback(
@@ -143,26 +146,25 @@ export default function App() {
 
   // SSE live sync (terminal CLI / external Agent / background trial runs)
   useEffect(() => {
-    const es = new EventSource("/api/events");
-    es.addEventListener("workflow_updated", (evt) => {
-      try {
-        const data = JSON.parse((evt as MessageEvent).data);
-        refreshList(selectedWfId || data.workflow_id, data.workflow_id === selectedWfId ? data.version : undefined);
-      } catch {
-        refreshList();
-      }
+    const es = new EventSource("./api/events");
+    es.addEventListener("registry_updated", () => {
+      refreshList(selectedWfId || undefined, workflow?.version).catch((err) => notify("rose", String(err)));
     });
     es.addEventListener("trial_finished", (evt) => {
       try {
         const data = JSON.parse((evt as MessageEvent).data);
+        if (data.trial_id === trialId) {
+          setTrialDevice(null);
+          setTrialId(null);
+        }
         notify(
           data.status === "MACRO_SUCCESS" || data.status === "RECOVERED_AND_RESUMED"
             ? "emerald"
             : "amber",
           `试跑结束 (${data.status})${data.failure_reason ? `：${data.failure_reason}` : ""}`
         );
-        if (data.workflow_id === selectedWfId) {
-          loadWorkflowDetail(data.workflow_id, data.version);
+        if (data.workflow_id === selectedWfId && data.version === workflow?.version) {
+          loadWorkflowDetail(data.workflow_id, data.version).catch((err) => notify("rose", String(err)));
           setMode("run");
           setDrawerTab("review");
         }
@@ -171,7 +173,25 @@ export default function App() {
       }
     });
     return () => es.close();
-  }, [selectedWfId, refreshList, loadWorkflowDetail]);
+  }, [selectedWfId, workflow?.version, refreshList, loadWorkflowDetail, trialId]);
+
+  useEffect(() => {
+    if (!trialId) return;
+    const interval = window.setInterval(async () => {
+      try {
+        const trial = await api.getTrial(trialId);
+        if (trial.status !== "RUNNING") {
+          setTrialId(null);
+          setTrialDevice(null);
+          notify(trial.status === "MACRO_SUCCESS" ? "emerald" : "amber", trial.failure_reason || `试跑结束（${trial.status}）`);
+          if (selectedWfId) await loadWorkflowDetail(selectedWfId, workflow?.version);
+        }
+      } catch {
+        // SSE reports completion when the connection is available again.
+      }
+    }, 2500);
+    return () => window.clearInterval(interval);
+  }, [trialId, selectedWfId, workflow?.version, loadWorkflowDetail]);
 
   const handleSelectWorkflow = async (wfId: string) => {
     setSelectedWfId(wfId);
@@ -216,21 +236,26 @@ export default function App() {
     }
   };
 
-  const handlePatch = async (operations: PatchOperation[], rationale: string, actor = "tester") => {
-    if (!workflow) return;
+  const handlePatch = async (
+    operations: PatchOperation[], rationale: string, actor = "tester", revision = workflow?.revision
+  ) => {
+    if (!workflow || !revision) return false;
     setBusy(true);
     try {
-      const res = await api.applyPatch(workflow.id, workflow.version, operations, rationale, actor);
+      const res = await api.applyPatch(workflow.id, workflow.version, operations, revision, rationale, actor);
       setWorkflow(res.workflow);
       setDiff(res.diff);
+      setPreviewProposal(null);
       setLastCli(
         `mobilerun workflow draft patch ${workflow.id} --version ${workflow.version} --ops-json '${JSON.stringify(
           operations
         )}'`
       );
       notify("emerald", rationale || "草稿已更新");
+      return true;
     } catch (err) {
       notify("rose", err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -243,11 +268,9 @@ export default function App() {
     setInsertPopup(null);
     if (!workflow || workflow.status !== "draft") return;
     const pkg = String(workflow.entry_check?.package || "");
-    const seq = workflow.nodes.length + 1;
     let action: Record<string, unknown>;
     if (kind === "assert_scoped_field") {
       action = {
-        step_id: `s${seq}_check`,
         action_type: "assert_scoped_field",
         label: "新增检查核对项",
         intent: "在目标页面限定范围内核查业务字段",
@@ -262,7 +285,6 @@ export default function App() {
       };
     } else if (kind === "tap_selector") {
       action = {
-        step_id: `s${seq}_tap`,
         action_type: "tap_selector",
         label: "点击唯一控件",
         intent: "点击页面上的唯一按钮",
@@ -271,7 +293,6 @@ export default function App() {
       };
     } else if (kind === "input_text") {
       action = {
-        step_id: `s${seq}_input`,
         action_type: "input_text",
         label: "输入文本",
         intent: "向输入框输入内容",
@@ -281,7 +302,6 @@ export default function App() {
       };
     } else {
       action = {
-        step_id: `s${seq}_wait`,
         action_type: "wait",
         label: "等待 2 秒",
         intent: "等待界面加载稳定",
@@ -289,7 +309,7 @@ export default function App() {
         pre_state: { phone_state: {}, nodes: [] },
       };
     }
-    await handlePatch([{ op: "insert_step", index: insertIndex, action }], `插入新节点 ${action.label}`);
+    if (!(await handlePatch([{ op: "insert_step", index: insertIndex, action }], `插入新节点 ${action.label}`))) return;
     setSelectedStepIndex(insertIndex);
     setDrawerTab("inspector");
   };
@@ -304,7 +324,8 @@ export default function App() {
         workflow.id,
         workflow.version,
         prompt,
-        selectedStepIndex
+        selectedStepIndex,
+        workflow.revision
       );
       const agentId = `a_${Date.now()}`;
       setChatItems((prev) => [
@@ -331,8 +352,11 @@ export default function App() {
   };
 
   const handleApplyProposal = async (chatId: string, proposal: AgentProposalResponse) => {
-    await handlePatch(proposal.operations, proposal.rationale || "应用 Agent 提议补丁", "agent");
-    setPreviewProposal(null);
+    if (!proposal.revision || proposal.revision !== workflow?.revision) {
+      notify("amber", "草稿已变化，请重新生成预览");
+      return;
+    }
+    if (!(await handlePatch(proposal.operations, proposal.rationale || "应用 Agent 提议补丁", "agent", proposal.revision))) return;
     setChatItems((prev) => prev.map((c) => (c.id === chatId ? { ...c, applied: true } : c)));
   };
 
@@ -347,7 +371,7 @@ export default function App() {
     if (note === null) return;
     setBusy(true);
     try {
-      const pub = await api.publish(workflow.id, workflow.version, note);
+      const pub = await api.publish(workflow.id, workflow.version, workflow.revision, note);
       await refreshList(pub.id, pub.version);
       setLastCli(`mobilerun workflow activate ${workflow.id} --version ${workflow.version}`);
       notify("emerald", `v${pub.version} 已原子发布生效`);
@@ -360,7 +384,7 @@ export default function App() {
 
   const handleRollback = async () => {
     if (!workflow) return;
-    const otherVersions = workflow.versions.filter((v) => v.version !== workflow.active_version);
+    const otherVersions = workflow.versions.filter((v) => v.status === "active" && !v.is_active);
     if (otherVersions.length === 0) return;
     const raw = window.prompt(
       `输入要回滚到的版本号（可选：${otherVersions.map((v) => `v${v.version}`).join(", ")}）：`,
@@ -383,13 +407,17 @@ export default function App() {
   };
 
   const handleTrialRun = async () => {
-    if (!workflow) return;
+    if (!workflow || !selectedDevice || trialDevice) return;
+    if (!window.confirm(`在设备 ${selectedDevice} 执行 ${workflow.id} v${workflow.version}？`)) return;
     setBusy(true);
+    setTrialDevice(selectedDevice);
     try {
       const res = await api.startTrial(workflow.id, workflow.version, {
-        device: selectedDevice || undefined,
-        on_divergence: "stop",
+        device: selectedDevice,
+        revision: workflow.revision,
+        confirm: true,
       });
+      setTrialId(res.trial_id);
       setLastCli(
         `mobilerun workflow run ${workflow.id} --version ${workflow.version} --allow-draft${
           selectedDevice ? ` --device ${selectedDevice}` : ""
@@ -398,8 +426,19 @@ export default function App() {
       notify("emerald", `试跑已启动 (${res.trial_id})，完成后画布将自动亮灯刷新`);
     } catch (err) {
       notify("rose", err instanceof Error ? err.message : String(err));
+      setTrialDevice(null);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleDryRun = async () => {
+    if (!workflow) return;
+    try {
+      const result = await api.dryRun(workflow.id, workflow.version);
+      notify("emerald", result.live_trial_allowed ? "离线校验通过" : "离线校验通过。真机执行请使用券商或专用 CLI。");
+    } catch (err) {
+      notify("rose", err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -410,7 +449,16 @@ export default function App() {
     setMode("run");
   };
 
-  // Build React Flow nodes & edges deterministically from workflow.nodes (zero saved coordinates!)
+  const matchingRun = activeRun?.workflow_id === workflow?.id
+    && activeRun?.manifest.workflow_version === workflow?.version
+    && (
+      activeRun?.manifest.workflow_revision === workflow?.revision
+      || (!activeRun?.manifest.workflow_revision && activeRun?.manifest.draft_validation === false && workflow?.status === "active")
+    ) ? activeRun : null;
+  const liveTrialAllowed = workflow?.validation.valid
+    && !workflow.capabilities.includes("broker_inspection")
+    && !workflow.nodes.some((node) => node.node_kind === "risk");
+
   const { flowNodes, flowEdges } = useMemo(() => {
     if (!workflow) return { flowNodes: [], flowEdges: [] };
     const displaySteps = previewProposal?.proposal.preview_nodes || workflow.nodes;
@@ -429,7 +477,7 @@ export default function App() {
         previewHit: previewIndices.has(idx),
         diffState: diff?.step_statuses?.[String(idx)],
         mode,
-        runEvidence: activeRun?.steps.find((s) => s.index === idx),
+        runEvidence: matchingRun?.steps.find((s) => s.index === idx),
         onSelect: (index: number) => setSelectedStepIndex(index),
       },
     }));
@@ -483,7 +531,7 @@ export default function App() {
     }
 
     return { flowNodes: nodesOut, flowEdges: edgesOut };
-  }, [workflow, previewProposal, selectedStepIndex, diff, mode, activeRun]);
+  }, [workflow, previewProposal, selectedStepIndex, diff, mode, matchingRun]);
 
   return (
     <div className="studio-shell" onClick={() => setInsertPopup(null)}>
@@ -550,11 +598,19 @@ export default function App() {
           </button>
           <button
             type="button"
-            className="btn sm primary"
+            className="btn sm"
             disabled={!workflow || busy}
+            onClick={handleDryRun}
+          >
+            离线校验
+          </button>
+          <button
+            type="button"
+            className="btn sm primary"
+            disabled={!liveTrialAllowed || !selectedDevice || busy || !!trialDevice}
             onClick={handleTrialRun}
           >
-            ▶ 真机试跑
+            {trialDevice ? "试跑中" : "▶ 真机试跑"}
           </button>
           <button
             type="button"
@@ -567,7 +623,7 @@ export default function App() {
           <button
             type="button"
             className="btn sm"
-            disabled={!workflow || workflow.versions.length < 2 || busy}
+            disabled={!workflow?.versions.some((v) => v.status === "active" && !v.is_active) || busy}
             onClick={handleRollback}
           >
             ↩ 回滚
@@ -600,11 +656,14 @@ export default function App() {
               {devices.length === 0 ? (
                 <option value="">未检测到 ADB 设备（仍可离线编排/模拟）</option>
               ) : (
-                devices.map((d) => (
+                <>
+                <option value="">选择一台在线设备</option>
+                {devices.map((d) => (
                   <option key={d.serial} value={d.serial}>
                     {d.serial} ({d.state})
                   </option>
-                ))
+                ))}
+                </>
               )}
             </select>
           </div>
@@ -715,6 +774,7 @@ export default function App() {
           diff={diff}
           runs={runs}
           activeRun={activeRun}
+          matchingRun={matchingRun}
           drawerTab={drawerTab}
           setDrawerTab={setDrawerTab}
           chatItems={chatItems}

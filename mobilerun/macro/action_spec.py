@@ -18,6 +18,7 @@ class ActionContext(Protocol):
     app_package: str | None
     state_threshold: float
     journal: RunJournal
+    manual_review_reason: str | None
 
     async def get_current_state_snapshot(self) -> State: ...
 
@@ -80,3 +81,15 @@ def recovery_actions(specs: dict[str, ActionSpec]) -> dict[str, tuple[str, ...]]
 def action_name(action: Action) -> str:
     value = action.get("action_type", action.get("type", ""))
     return value if isinstance(value, str) else ""
+
+
+def is_high_risk_action(action: Action, specs: dict[str, ActionSpec]) -> bool:
+    """Apply the same side-effect classification in authoring and replay."""
+    kind = action_name(action)
+    spec = specs.get(kind)
+    return (
+        str(action.get("risk") or "").lower() == "high"
+        or str(action.get("side_effect") or "").lower() == "irreversible"
+        or bool(spec and spec.high_risk)
+        or kind in {"send", "submit", "purchase", "pay", "delete", "authorize", "confirm", "cancel_active_order"}
+    )

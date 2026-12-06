@@ -173,6 +173,20 @@ Read the full [framework documentation](https://docs.mobilerun.ai/framework/quic
 - **App cards and custom tools:** Add app-specific guidance to make agent perform better on your use-cases.
 - **Docker:** Run Mobilerun in a container for repeatable local environments.
 
+## Workflow Studio
+
+Run the Studio from the checkout. Python serves the bundled frontend.
+
+```bash
+uv run mobilerun workflow studio --host 127.0.0.1 --port 8765
+```
+
+Open the startup link in your browser. For a remote workspace, use a private port forward and pass the startup token on the first visit. Treat the link as an operator credential.
+
+The built-in logistics example uses a fixture app package and synthetic screen snapshots. Use it for offline validation and assertion simulation. Live trials require an explicitly selected online Android device and operator confirmation. Use the dedicated preflight and confirmed `workflow broker-run` path for brokerage inspections.
+
+Use `workflow draft create`, `draft patch`, `draft diff`, and `draft simulate` to review edits from the terminal. `workflow activate --review-note` records the review. `workflow rollback` accepts previously published versions. See the [workflow runbook](docs/workflow-runbook.md) for the inspection and evidence procedures.
+
 ## ☁️ Framework vs Cloud
 
 | | Mobilerun Framework | Mobilerun Cloud |

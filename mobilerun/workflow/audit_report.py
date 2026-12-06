@@ -269,18 +269,21 @@ def build_audit_row(run_dir: str | Path) -> dict[str, Any]:
     route = _route(events)
     result_status = result.get("status")
     notes = _abnormal_notes(events, connectivity, route, funds, order, cancel, result_status)
+    manual_review = (result.get("details") or {}).get("manual_review_required") is True
+    if manual_review and result.get("failure_reason"):
+        notes.append(result["failure_reason"])
     if session_recovered:
         notes.append("会话恢复：首次券商会话未建立，恢复重试后成功")
     evidence = _evidence_screenshots(run_dir, events)
     inferred_unknown = _side_effect_unknown(events, result_status)
     if inferred_unknown:
         notes.append("副作用结果：未知，已执行高风险动作但未完成后续核验")
-    if inferred_unknown:
+    if inferred_unknown or result_status == "UNKNOWN_OUTCOME":
         conclusion = "未知"
+    elif manual_review:
+        conclusion = "警告"
     elif result_status in {"INFRASTRUCTURE_ERROR", "BLOCKED", "FAILED"}:
         conclusion = "失败"
-    elif result_status == "UNKNOWN_OUTCOME":
-        conclusion = "未知"
     elif any(value == "失败" for value in (connectivity, funds, order, cancel)):
         conclusion = "失败"
     elif any(value == "警告" for value in (funds,)):

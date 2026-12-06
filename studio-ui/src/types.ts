@@ -40,6 +40,7 @@ export interface WorkflowDetail {
   status: string;
   is_active: boolean;
   active_version: number | null;
+  revision: string;
   latest_version: number;
   parent_version?: number | null;
   versions: VersionSummary[];
@@ -104,6 +105,7 @@ export interface AgentProposalResponse {
   guardrail_code?: string;
   message: string;
   rationale?: string;
+  revision?: string;
   questions?: string[];
   operations: PatchOperation[];
   affected_indices?: number[];
@@ -136,7 +138,7 @@ export interface SimulationResult {
     id: string;
     tag: string;
     title: string;
-    base: SimulationVerdict;
+    base: SimulationVerdict | null;
     target: SimulationVerdict;
     behavior_changed: boolean;
   }>;
@@ -168,10 +170,7 @@ export interface RunStepEvidence {
   expected_values: string[] | null;
   screenshots: Record<string, string>;
   recovered: boolean;
-  repair_suggestion: {
-    summary: string;
-    operations: PatchOperation[];
-  } | null;
+
 }
 
 export interface RunDetail {

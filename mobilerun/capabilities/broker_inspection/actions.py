@@ -659,80 +659,83 @@ async def verify_money_sum(player, driver, action, current_state):
     return True
 
 
-async def verify_order_status(player, driver, action, current_state):
-    def match_order_status(state_now):
-        raw_statuses = action.get("status_texts", [])
-        if isinstance(raw_statuses, str):
-            raw_statuses = raw_statuses.split("|")
-        expected = [str(value).strip() for value in raw_statuses if str(value).strip()]
-        mode = action.get("match_mode", "contains")
-        raw_targets = action.get("target_texts", [])
-        if isinstance(raw_targets, str):
-            raw_targets = raw_targets.split("|")
-        target_texts = [str(value).strip() for value in raw_targets if str(value).strip()]
-        target_nodes = []
-        if target_texts:
-            target_nodes = [
-                node
-                for node in state_now.get("nodes", [])
-                if any(
-                    _status_matches(str(node.get("text") or "").strip(), target, mode)
-                    for target in target_texts
-                )
-            ]
-        matches = []
-        observed_candidates = []
-        phase_keywords = {
-            "pending": ("申报", "未报"),
-            "cancelled": ("撤单", "已撤", "待撤"),
-        }.get(action.get("phase"), ())
-        for node in state_now.get("nodes", []):
-            text = str(node.get("text") or "").strip()
-            if not text:
-                continue
-            if target_texts and not target_nodes:
-                continue
-            if target_texts and target_nodes:
-                bounds = node.get("bounds") or {}
-                try:
-                    node_center_y = (int(bounds["top"]) + int(bounds["bottom"])) / 2
-                    in_target_row = any(
-                        abs(
-                            node_center_y
-                            - (
-                                (
-                                    int(target.get("bounds", {}).get("top", 0))
-                                    + int(target.get("bounds", {}).get("bottom", 0))
-                                )
-                                / 2
+def observe_order_status(action: dict, state_now: dict) -> tuple[list, list, list, list, list]:
+    """Match the existing broker status rule against a single captured UI state."""
+    raw_statuses = action.get("status_texts", [])
+    if isinstance(raw_statuses, str):
+        raw_statuses = raw_statuses.split("|")
+    expected = [str(value).strip() for value in raw_statuses if str(value).strip()]
+    mode = action.get("match_mode", "contains")
+    raw_targets = action.get("target_texts", [])
+    if isinstance(raw_targets, str):
+        raw_targets = raw_targets.split("|")
+    target_texts = [str(value).strip() for value in raw_targets if str(value).strip()]
+    target_nodes = []
+    if target_texts:
+        target_nodes = [
+            node
+            for node in state_now.get("nodes", [])
+            if any(
+                _status_matches(str(node.get("text") or "").strip(), target, mode)
+                for target in target_texts
+            )
+        ]
+    matches = []
+    observed_candidates = []
+    phase_keywords = {
+        "pending": ("申报", "未报"),
+        "cancelled": ("撤单", "已撤", "待撤"),
+    }.get(action.get("phase"), ())
+    for node in state_now.get("nodes", []):
+        text = str(node.get("text") or "").strip()
+        if not text:
+            continue
+        if target_texts and not target_nodes:
+            continue
+        if target_texts and target_nodes:
+            bounds = node.get("bounds") or {}
+            try:
+                node_center_y = (int(bounds["top"]) + int(bounds["bottom"])) / 2
+                in_target_row = any(
+                    abs(
+                        node_center_y
+                        - (
+                            (
+                                int(target.get("bounds", {}).get("top", 0))
+                                + int(target.get("bounds", {}).get("bottom", 0))
                             )
+                            / 2
                         )
-                        <= 140
-                        for target in target_nodes
                     )
-                except (TypeError, ValueError):
-                    in_target_row = False
-                if not in_target_row:
-                    continue
-                # Lists are newest-first. An older row for the same
-                # instrument must not prove this order's outcome.
-                row_centers = [
-                    (
-                        int(target.get("bounds", {}).get("top", 0))
-                        + int(target.get("bounds", {}).get("bottom", 0))
-                    )
-                    / 2
+                    <= 140
                     for target in target_nodes
-                ]
-                nearest_row = min(row_centers, key=lambda y: abs(node_center_y - y))
-                if nearest_row != min(row_centers):
-                    continue
-            if phase_keywords and any(keyword in text for keyword in phase_keywords):
-                observed_candidates.append(text)
-            if any(_status_matches(text, candidate, mode) for candidate in expected):
-                matches.append(text)
-        return expected, target_texts, target_nodes, matches, observed_candidates
+                )
+            except (TypeError, ValueError):
+                in_target_row = False
+            if not in_target_row:
+                continue
+            # Lists are newest-first. An older row for the same
+            # instrument must not prove this order's outcome.
+            row_centers = [
+                (
+                    int(target.get("bounds", {}).get("top", 0))
+                    + int(target.get("bounds", {}).get("bottom", 0))
+                )
+                / 2
+                for target in target_nodes
+            ]
+            nearest_row = min(row_centers, key=lambda y: abs(node_center_y - y))
+            if nearest_row != min(row_centers):
+                continue
+        if phase_keywords and any(keyword in text for keyword in phase_keywords):
+            observed_candidates.append(text)
+        if any(_status_matches(text, candidate, mode) for candidate in expected):
+            matches.append(text)
+    return expected, target_texts, target_nodes, matches, observed_candidates
 
+
+
+async def verify_order_status(player, driver, action, current_state):
     refresh_retries = min(3, max(0, int(action.get("refresh_retries", 1))))
     wait_seconds = min(60.0, max(0.0, float(action.get("status_wait_seconds", 0))))
     deadline = time.monotonic() + wait_seconds
@@ -740,9 +743,7 @@ async def verify_order_status(player, driver, action, current_state):
     polls = 0
     state = current_state or await player.get_current_state_snapshot()
     while True:
-        expected, target_texts, target_nodes, matches, observed_candidates = match_order_status(
-            state
-        )
+        expected, target_texts, target_nodes, matches, observed_candidates = observe_order_status(action, state)
         verified = bool(matches)
         if verified:
             break
@@ -786,6 +787,11 @@ async def verify_order_status(player, driver, action, current_state):
         verified=verified,
     )
     if not verified:
+        if state.get("nodes"):
+            player.manual_review_reason = (
+                "请人工核对委托和券商业务时段（开市、休市或清算）。"
+                "当前观测未能确认预期状态，确认委托和撤单结果前请勿重跑。"
+            )
         logger.error("❌ order status not found: %s", expected)
     else:
         logger.info("✅ order status verified: %s", sorted(set(matches)))

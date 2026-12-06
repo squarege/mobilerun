@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
+
+from mobilerun.macro.state import usable_tap_target
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +95,8 @@ def _bounds_edges(node: Dict[str, Any]) -> Optional[tuple[float, float, float]]:
         cy = float(center_y) if center_y is not None else (top + bottom) / 2.0
     except (TypeError, ValueError):
         cy = (top + bottom) / 2.0
+    if not (math.isfinite(top) and math.isfinite(bottom) and top <= cy <= bottom and top < bottom):
+        return None
     return top, bottom, cy
 
 
@@ -192,7 +197,7 @@ def evaluate_scoped_assertion(
 
     # Stage 1: Observation health
     nodes = (state or {}).get("nodes") if isinstance(state, dict) else None
-    if not isinstance(state, dict) or not isinstance(nodes, list) or len(nodes) == 0:
+    if not isinstance(nodes, list) or not nodes or not all(isinstance(node, dict) for node in nodes):
         stages.append(
             StageOutcome(
                 1, "观测通道健康检查", False, "UI 节点树为空或观测通道不可用 (OBSERVATION_UNAVAILABLE)"
@@ -289,16 +294,20 @@ def evaluate_scoped_assertion(
                 stages=stages,
             )
         edges = _bounds_edges(below_matches[0])
-        if edges is not None:
-            min_y = edges[1]
+        if edges is None:
+            stages.append(StageOutcome(3, "作用域与目标锁定", False, "上界缺少有效坐标"))
+            return AssertionVerdict(False, "OBSERVATION_UNAVAILABLE", "scope.below has no usable bounds", stages=stages)
+        min_y = edges[1]
 
     above_sel = scope.get("above")
     if isinstance(above_sel, dict) and above_sel:
         above_matches = [n for n in nodes if _selector_matches(n, above_sel)]
         if len(above_matches) == 1:
             edges = _bounds_edges(above_matches[0])
-            if edges is not None:
-                max_y = edges[0]
+            if edges is None:
+                stages.append(StageOutcome(3, "作用域与目标锁定", False, "下界缺少有效坐标"))
+                return AssertionVerdict(False, "OBSERVATION_UNAVAILABLE", "scope.above has no usable bounds", stages=stages)
+            max_y = edges[0]
         elif len(above_matches) > 1:
             stages.append(
                 StageOutcome(
@@ -338,9 +347,9 @@ def evaluate_scoped_assertion(
         edges = _bounds_edges(node)
         if (min_y is not None or max_y is not None) and edges is None:
             continue
-        if min_y is not None and edges is not None and edges[2] < min_y:
+        if min_y is not None and edges is not None and edges[0] < min_y:
             continue
-        if max_y is not None and edges is not None and edges[2] > max_y:
+        if max_y is not None and edges is not None and edges[1] > max_y:
             continue
         scoped_nodes.append(node)
 
@@ -382,7 +391,7 @@ def evaluate_scoped_assertion(
             stages=stages,
         )
 
-    if cardinality == "unique" and len(target_rows) > 1:
+    if len(target_rows) > 1 and cardinality != "topmost":
         stages.append(
             StageOutcome(
                 3,
@@ -400,11 +409,19 @@ def evaluate_scoped_assertion(
             stages=stages,
         )
 
-    def _row_sort_y(node: Dict[str, Any]) -> float:
-        edges = _bounds_edges(node)
-        return edges[2] if edges is not None else 0.0
-
-    selected_row = min(target_rows, key=_row_sort_y)
+    if len(target_rows) == 1:
+        selected_row = target_rows[0]
+    else:
+        position_by_row = [_bounds_edges(row) for row in target_rows]
+        if any(edges is None for edges in position_by_row):
+            stages.append(StageOutcome(3, "作用域与目标锁定", False, "目标行缺少有效坐标"))
+            return AssertionVerdict(False, "OBSERVATION_UNAVAILABLE", "cannot order targets without bounds", stages=stages)
+        top_y = min(edges[2] for edges in position_by_row if edges is not None)
+        top_rows = [row for row, edges in zip(target_rows, position_by_row, strict=True) if edges and edges[2] == top_y]
+        if len(top_rows) != 1:
+            stages.append(StageOutcome(3, "作用域与目标锁定", False, "顶部目标不唯一"))
+            return AssertionVerdict(False, "AMBIGUOUS_TARGET", "multiple targets share the top row", stages=stages)
+        selected_row = top_rows[0]
     selected_edges = _bounds_edges(selected_row)
     stages.append(
         StageOutcome(
@@ -422,24 +439,31 @@ def evaluate_scoped_assertion(
     # Stage 4: Extract field from selected row
     row_candidates: List[Dict[str, Any]] = []
     if isinstance(field_selector, dict) and field_selector:
+        peers = []
+        if key_text or item_selector:
+            row_selector = item_selector or (
+                {"resource_id": selected_row["resource_id"]} if selected_row.get("resource_id") else {}
+            )
+            peers = [
+                _bounds_edges(node) for node in scoped_nodes
+                if node is not selected_row and _selector_matches(node, row_selector)
+            ]
         for node in scoped_nodes:
             if not _selector_matches(node, field_selector):
                 continue
-            if selected_edges is not None:
+            if node is not selected_row:
                 edges = _bounds_edges(node)
-                if edges is None or abs(edges[2] - selected_edges[2]) > row_tolerance:
+                if edges is None or selected_edges is None or None in peers:
+                    continue
+                distance = abs(edges[2] - selected_edges[2])
+                if (
+                    distance > row_tolerance
+                    or min(edges[1], selected_edges[1]) <= max(edges[0], selected_edges[0])
+                    or any(abs(edges[2] - peer[2]) <= distance for peer in peers if peer is not None)
+                ):
                     continue
             row_candidates.append(node)
-    elif key_text and selected_edges is not None:
-        # Look for text nodes aligned in the same visual row as the matched key node
-        row_candidates = [
-            node
-            for node in scoped_nodes
-            if _node_text(node)
-            and (_bounds_edges(node) is not None)
-            and abs(_bounds_edges(node)[2] - selected_edges[2]) <= row_tolerance
-        ]
-    else:
+    elif not key_text or item_selector:
         row_candidates = [selected_row]
 
     if not row_candidates:
@@ -473,60 +497,20 @@ def evaluate_scoped_assertion(
             stages=stages,
         )
 
-    # Stage 5: Rule evaluation
-    if isinstance(field_selector, dict) and field_selector or len(row_candidates) == 1:
-        field_node = row_candidates[0]
-        observed_text = _node_text(field_node)
-        stages.append(StageOutcome(4, "目标行字段提取", True, f"提取字段值：{observed_text!r}"))
-        ok, matched_rule, detail = _evaluate_rule(observed_text, action)
-        stages.append(StageOutcome(5, "确定性规则判定", ok, detail))
-        return AssertionVerdict(
-            passed=ok,
-            failure_code="PASS" if ok else "VALUE_MISMATCH",
-            reason=detail,
-            observed_value=observed_text,
-            matched_rule=matched_rule,
-            page_anchors_matched=matched_anchors,
-            scope_match_count=len(target_rows),
-            matched_bounds=field_node.get("bounds") or selected_row.get("bounds"),
-            stages=stages,
-        )
-
-    # Multiple sibling texts in the target row when no explicit field_selector was set:
-    # check each distinct non-key text against the rule, reporting all observed texts on mismatch.
-    row_texts = [_node_text(n) for n in row_candidates if _node_text(n)]
-    stages.append(
-        StageOutcome(4, "目标行字段提取", True, f"提取目标行文本：{', '.join(row_texts[:6])}")
-    )
-    for node in row_candidates:
-        text = _node_text(node)
-        ok, matched_rule, detail = _evaluate_rule(text, action)
-        if ok:
-            stages.append(StageOutcome(5, "确定性规则判定", True, detail))
-            return AssertionVerdict(
-                passed=True,
-                failure_code="PASS",
-                reason=detail,
-                observed_value=text,
-                matched_rule=matched_rule,
-                page_anchors_matched=matched_anchors,
-                scope_match_count=len(target_rows),
-                matched_bounds=node.get("bounds") or selected_row.get("bounds"),
-                stages=stages,
-            )
-
-    non_key_texts = [t for t in row_texts if t != key_text] or row_texts
-    observed_summary = " | ".join(dict.fromkeys(non_key_texts))
-    _, _, detail = _evaluate_rule(observed_summary, action)
-    stages.append(StageOutcome(5, "确定性规则判定", False, detail))
+    field_node = row_candidates[0]
+    observed_text = _node_text(field_node)
+    stages.append(StageOutcome(4, "目标行字段提取", True, f"提取字段值：{observed_text!r}"))
+    ok, matched_rule, detail = _evaluate_rule(observed_text, action)
+    stages.append(StageOutcome(5, "确定性规则判定", ok, detail))
     return AssertionVerdict(
-        passed=False,
-        failure_code="VALUE_MISMATCH",
+        passed=ok,
+        failure_code="PASS" if ok else "VALUE_MISMATCH",
         reason=detail,
-        observed_value=observed_summary,
+        observed_value=observed_text,
+        matched_rule=matched_rule,
         page_anchors_matched=matched_anchors,
         scope_match_count=len(target_rows),
-        matched_bounds=selected_row.get("bounds"),
+        matched_bounds=field_node.get("bounds") or selected_row.get("bounds"),
         stages=stages,
     )
 
@@ -544,7 +528,13 @@ async def assert_scoped_field(player, driver, action: Dict[str, Any], current_st
     refreshes = 0
     polls = 0
     empty_streak = 0
-    state = current_state if current_state else await player.get_current_state_snapshot()
+    async def observe():
+        try:
+            return await player.get_current_state_snapshot()
+        except Exception:
+            return None
+
+    state = current_state if current_state is not None else await observe()
 
     while True:
         verdict = evaluate_scoped_assertion(action, state)
@@ -569,11 +559,26 @@ async def assert_scoped_field(player, driver, action: Dict[str, Any], current_st
         )
 
         # Optional bounded read-only refresh button click (only when uniquely visible)
-        if refreshes < max_refreshes and isinstance(refresh_selector, dict) and refresh_selector:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if (
+            refreshes < max_refreshes
+            and refresh_settle_s < remaining
+            and verdict.failure_code in {"NOT_FOUND", "VALUE_MISMATCH"}
+            and action.get("refresh_read_only") is True
+            and verdict.page_anchors_matched
+            and isinstance(refresh_selector, dict)
+            and refresh_selector.get("resource_id")
+        ):
             refresh_nodes = [
                 n for n in (state or {}).get("nodes", []) if _selector_matches(n, refresh_selector)
             ]
-            if len(refresh_nodes) == 1:
+            if (
+                len(refresh_nodes) == 1
+                and refresh_nodes[0].get("clickable") is True
+                and usable_tap_target(refresh_nodes[0])
+            ):
                 bounds = refresh_nodes[0].get("bounds") or {}
                 cx, cy = bounds.get("center_x"), bounds.get("center_y")
                 if cx is not None and cy is not None:
@@ -582,15 +587,12 @@ async def assert_scoped_field(player, driver, action: Dict[str, Any], current_st
                     refreshes += 1
                     await asyncio.sleep(refresh_settle_s)
                     polls += 1
-                    state = await player.get_current_state_snapshot()
+                    state = await observe()
                     continue
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
         await asyncio.sleep(min(poll_s, remaining))
         polls += 1
-        state = await player.get_current_state_snapshot()
+        state = await observe()
 
     player._last_assertion_verdict = verdict
     player.journal.append(

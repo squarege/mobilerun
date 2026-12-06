@@ -97,10 +97,11 @@ def validate_workflow(ctx, workflow_id: str, version: Optional[int]):
 @workflow_cli.command("activate")
 @click.argument("workflow_id")
 @click.option("--version", type=int, required=True)
+@click.option("--review-note", default="", help="Operator review recorded in the governance log.")
 @click.pass_context
-def activate_workflow(ctx, workflow_id: str, version: int):
+def activate_workflow(ctx: click.Context, workflow_id: str, version: int, review_note: str) -> None:
     """Activate a validated workflow version."""
-    metadata = ctx.obj["registry"].activate(workflow_id, version=version)
+    metadata = ctx.obj["registry"].activate(workflow_id, version=version, review_note=review_note)
     click.echo(json.dumps(metadata, ensure_ascii=False, indent=2))
 
 
@@ -484,12 +485,16 @@ def draft_create(ctx, workflow_id, source_version, rationale):
 @click.option("--version", type=int, required=True, help="Target draft version.")
 @click.option("--ops-json", required=True, help="JSON array of typed patch operations.")
 @click.option("--rationale", default="", help="Human-readable rationale.")
+@click.option("--revision", default=None, help="Reject the patch if its reviewed draft revision changed.")
 @click.pass_context
-def draft_patch(ctx, workflow_id, version, ops_json, rationale):
+def draft_patch(
+    ctx: click.Context, workflow_id: str, version: int, ops_json: str, rationale: str,
+    revision: str | None,
+) -> None:
     """Apply typed patch operations to a draft workflow."""
     try:
         ops = json.loads(ops_json)
-        res = ctx.obj["cp"].apply_patch(workflow_id, version, ops, rationale=rationale)
+        res = ctx.obj["cp"].apply_patch(workflow_id, version, ops, rationale=rationale, revision=revision)
     except (json.JSONDecodeError, ControlPlaneError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(res, ensure_ascii=False, indent=2))

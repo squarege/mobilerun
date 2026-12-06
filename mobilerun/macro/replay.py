@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 from mobilerun_core_local.driver.android import AndroidDriver
 
 from mobilerun.agent.utils.trajectory import Trajectory
-from mobilerun.macro.action_spec import ActionSet, action_name
+from mobilerun.macro.action_spec import ActionSet, action_name, is_high_risk_action
 from mobilerun.macro.actions import BUILTIN_ACTIONS
 from mobilerun.macro.assertions import evaluate_scoped_assertion
 from mobilerun.macro.contracts import RecoveryOutcome, RunResult
@@ -109,6 +109,7 @@ class MacroPlayer:
         self.state_provider = None
         self._auto_state_provider = False
         self.driver: AndroidDriver | None = None
+        self.manual_review_reason: str | None = None
         self.credential_manager = None
         self._credential_load_error: Optional[str] = None
 
@@ -504,6 +505,7 @@ class MacroPlayer:
             )
 
             guarded_tap = self._tap_readiness_for(action) is not None
+            self.manual_review_reason = None
             while True:
                 # Entry actions are responsible for establishing their own app
                 # context; requiring the recorder's launcher snapshot here makes
@@ -557,6 +559,12 @@ class MacroPlayer:
                     self.last_divergence["reason"],
                 )
 
+                if action_type == "assert_scoped_field":
+                    verdict = evaluate_scoped_assertion(action, current_state)
+                    if verdict.failure_code in {"OBSERVATION_UNAVAILABLE", "AMBIGUOUS_TARGET", "VALUE_MISMATCH"}:
+                        result.details["failure_code"] = verdict.failure_code
+                        status = "UNKNOWN_OUTCOME" if side_effect_executed else "BLOCKED"
+                        return self._failed_result(result, offset, verdict.reason, status=status)
                 if self._is_high_risk(action):
                     return self._failed_result(result, offset, self.last_divergence["reason"], status="BLOCKED")
 
@@ -651,6 +659,7 @@ class MacroPlayer:
             if (
                 not success
                 and not self._is_high_risk(action)
+                and self.manual_review_reason is None
                 and not skip_assertion_recovery
                 and self.on_mismatch == "recover"
             ):
@@ -711,6 +720,17 @@ class MacroPlayer:
                 if final_verdict is not None:
                     failure_reason = f"{final_verdict.failure_code}: {final_verdict.reason}"
                     result.details["failure_code"] = final_verdict.failure_code
+                if self.manual_review_reason:
+                    failure_reason = self.manual_review_reason
+                    result.details["manual_review_required"] = True
+                    try:
+                        failure_state = await self.get_current_state_snapshot()
+                    except Exception:
+                        failure_state = None
+                    evidence = await self._capture_artifacts(step_index, "manual-review", failure_state)
+                    self.journal.append(
+                        "manual_review_required", index=step_index, reason=failure_reason, **evidence
+                    )
                 self.journal.append(
                     "step",
                     index=step_index,
@@ -882,7 +902,8 @@ class MacroPlayer:
             verdict = evaluate_scoped_assertion(action, state)
             if verdict.failure_code in {"OBSERVATION_UNAVAILABLE", "WRONG_PAGE"}:
                 return False, verdict.reason
-            return True, "assertion page ready for original-rule re-verification"
+            if action.get("page_anchors"):
+                return True, "assertion page ready for original-rule re-verification"
         if completed and (verifier := self.completion_verifier(action)):
             return verifier(self, action, next_action, state)
         expected = self._recovery_expected_state(action, next_action, completed)
@@ -1011,19 +1032,7 @@ class MacroPlayer:
         return outcome
 
     def _is_high_risk(self, action: Dict[str, Any]) -> bool:
-        if str(action.get("risk", "")).lower() == "high":
-            return True
-        action_type = action_name(action)
-        spec = self.action_specs.get(action_type)
-        return bool(spec and spec.high_risk) or action_type in {
-            "send",
-            "submit",
-            "purchase",
-            "pay",
-            "delete",
-            "authorize",
-            "confirm",
-        }
+        return is_high_risk_action(action, self.action_specs)
 
     async def _replay_text_input(self, driver, text, action, before):
         """Verify the intended field by identity even when typing reflows the UI."""

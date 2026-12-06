@@ -73,12 +73,15 @@ class StudioPatchAgent:
         *,
         selected_step_index: Optional[int] = None,
         use_llm: bool = True,
+        revision: str | None = None,
     ) -> Dict[str, Any]:
         text = (prompt or "").strip()
         if not text:
             raise ControlPlaneError("EMPTY_PROMPT", "请输入自然语言调整需求")
 
         wf = self.control_plane.get_workflow(workflow_id, version)
+        if revision is not None and revision != wf["revision"]:
+            raise ControlPlaneError("REVISION_CONFLICT", "草稿已变化，请刷新后重试", status_code=409)
 
         # Hard human-only governance check before calling any model
         if _PUBLISH_INTENT.search(text):
@@ -145,7 +148,7 @@ class StudioPatchAgent:
 
         try:
             preview = self.control_plane.preview_patch(
-                workflow_id, version, operations, actor="agent"
+                workflow_id, version, operations, actor="agent", revision=wf["revision"],
             )
         except ControlPlaneError as exc:
             return {
@@ -170,6 +173,7 @@ class StudioPatchAgent:
             "mode": mode,
             "message": str(raw_plan.get("message") or preview["diff"]["summary"]),
             "rationale": str(raw_plan.get("rationale") or text),
+            "revision": preview["revision"],
             "operations": operations,
             "affected_indices": preview["affected_indices"],
             "diff": preview["diff"],
