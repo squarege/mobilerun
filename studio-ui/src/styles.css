@@ -18,6 +18,8 @@
   --risk-bg: #ffe4e6;
   --amber: #d97706;
   --amber-bg: #fef3c7;
+  --branch: #4338ca;
+  --branch-bg: #eef2ff;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
 }
@@ -39,6 +41,7 @@ body,
 
 .studio-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto 1fr auto;
   height: 100vh;
   overflow: hidden;
@@ -191,6 +194,7 @@ body,
 
   .side-panel:not(.panel-collapsed) {
     position: absolute;
+    grid-area: auto;
     inset-block: 0;
     max-width: calc(100% - var(--rail-width));
     z-index: 6;
@@ -261,6 +265,7 @@ body,
   position: absolute;
   top: 12px;
   left: 12px;
+  max-width: calc(100% - 24px);
   z-index: 5;
   background: rgba(255, 255, 255, 0.94);
   backdrop-filter: blur(6px);
@@ -310,6 +315,7 @@ body,
 .step-node.kind-assert { border-top: 4px solid var(--assert); }
 .step-node.kind-subflow { border-top: 4px solid var(--subflow); }
 .step-node.kind-risk { border-top: 4px solid var(--risk); }
+.step-node.kind-branch { border-top: 4px solid var(--branch); }
 
 .step-node.selected {
   border-color: #0f172a;
@@ -330,6 +336,7 @@ body,
 .step-node.run-verified { border-color: var(--assert); }
 .step-node.run-failed { border-color: var(--amber); background: #fffdf5; }
 .step-node.run-blocked { border-color: var(--risk); background: #fff5f6; }
+.step-node.run-skipped { opacity: 0.62; }
 
 .step-badge {
   position: absolute;
@@ -348,6 +355,7 @@ body,
 .step-badge.fail { background: var(--amber); }
 .step-badge.risk { background: var(--risk); }
 .step-badge.rec { background: var(--act); }
+.step-badge.skipped { background: var(--subtle); }
 
 .step-head {
   display: flex;
@@ -372,6 +380,38 @@ body,
 .kind-assert .step-icon { background: var(--assert-bg); color: var(--assert); }
 .kind-subflow .step-icon { background: var(--subflow-bg); color: var(--subflow); }
 .kind-risk .step-icon { background: var(--risk-bg); color: var(--risk); }
+.kind-branch .step-icon { background: var(--branch-bg); color: var(--branch); }
+
+.step-join {
+  margin-right: auto;
+  color: var(--branch);
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.branch-edge-label {
+  position: absolute;
+  background: var(--surface);
+  color: var(--branch);
+  border: 1px solid #c7d2fe;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.branch-edge-taken { background: var(--branch-bg); font-weight: 700; }
+
+.insert-branch-button {
+  width: 100%;
+  margin-top: 6px;
+  text-align: left;
+}
+
+.branch-editor-hint { color: var(--muted); font-size: 12px; }
+.branch-editor .field select + input { margin-top: 6px; }
+.branch-editor-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 .step-id {
   font-family: var(--mono);

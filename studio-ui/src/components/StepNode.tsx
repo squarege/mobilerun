@@ -6,6 +6,7 @@ export interface StepNodeData extends Record<string, unknown> {
   step: StepCard;
   selected: boolean;
   previewHit: boolean;
+  isJoin?: boolean;
   diffState?: "added" | "modified" | "unchanged";
   mode: "edit" | "run";
   runEvidence?: RunStepEvidence;
@@ -19,16 +20,23 @@ const ICONS: Record<string, string> = {
   act: "▶",
   assert: "✓",
   risk: "!",
+  branch: "◇",
 };
 
 export const StepNode: React.FC<NodeProps<StepFlowNode>> = ({ data }) => {
-  const { step, selected, previewHit, diffState, mode, runEvidence, onSelect } = data;
+  const { step, selected, previewHit, isJoin, diffState, mode, runEvidence, onSelect } = data;
 
   let badge: { cls: string; text: string } | null = null;
   let runCls = "";
   if (mode === "run" && runEvidence) {
     if (runEvidence.recovered && runEvidence.status === "VERIFIED") {
       badge = { cls: "rec", text: "🛡 恢复后复核" };
+      runCls = "run-verified";
+    } else if (runEvidence.status === "SKIPPED") {
+      badge = { cls: "skipped", text: "未走此路径" };
+      runCls = "run-skipped";
+    } else if (runEvidence.branch_taken) {
+      badge = { cls: "rec", text: runEvidence.branch_taken === "then" ? "条件满足" : "走否则路径" };
       runCls = "run-verified";
     } else if (runEvidence.status === "VERIFIED") {
       badge = { cls: "pass", text: "✓ PASS" };
@@ -57,7 +65,7 @@ export const StepNode: React.FC<NodeProps<StepFlowNode>> = ({ data }) => {
         ? "高风险 · 禁自动重试"
         : step.timeout_s != null
           ? `超时 ${step.timeout_s}s`
-          : step.action_type;
+          : step.node_kind === "branch" ? "条件分支" : step.action_type;
 
   const pageShort = step.page.includes("/")
     ? step.page.split("/").slice(-1)[0]
@@ -74,6 +82,7 @@ export const StepNode: React.FC<NodeProps<StepFlowNode>> = ({ data }) => {
       {badge && <span className={`step-badge ${badge.cls}`}>{badge.text}</span>}
       <div className="step-head">
         <span className="step-icon">{ICONS[step.node_kind] || "•"}</span>
+        {isJoin && <span className="step-join">汇合</span>}
         <span className="step-id">
           #{step.index + 1} · {step.step_id}
         </span>

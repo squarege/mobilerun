@@ -19,6 +19,7 @@ from mobilerun.agent.utils.trajectory import Trajectory
 from mobilerun.macro.action_spec import ActionSet, action_name, is_high_risk_action
 from mobilerun.macro.actions import BUILTIN_ACTIONS
 from mobilerun.macro.assertions import evaluate_scoped_assertion
+from mobilerun.macro.branches import BRANCH_ACTION, BranchChoice, compile_branches, evaluate_branch
 from mobilerun.macro.contracts import RecoveryOutcome, RunResult
 from mobilerun.macro.handoff import run_agent_handoff
 from mobilerun.macro.journal import RunJournal
@@ -471,9 +472,19 @@ class MacroPlayer:
             last_verified_checkpoint=start_from_step - 1,
             journal_path=str(self.journal.path) if self.journal.path else None,
         )
+        end_index = start_from_step + len(actions)
+        try:
+            plan = compile_branches(all_actions)
+            plan.validate_range(start_from_step, end_index)
+        except ValueError as exc:
+            return self._failed_result(result, 0, str(exc), status="BLOCKED")
+        if plan.branches:
+            if self.on_mismatch == "agent":
+                return self._failed_result(result, 0, "branched workflows require stop or scoped recovery", status="BLOCKED")
+            result.details["steps_skipped"] = 0
         for action in actions:
             kind = action_name(action)
-            if kind not in self.action_specs:
+            if kind != BRANCH_ACTION and kind not in self.action_specs:
                 return self._failed_result(result, 0, f"unknown or disabled action type: {kind!r}")
 
         recovered = False
@@ -482,13 +493,23 @@ class MacroPlayer:
         logger.info(f"🎬 Starting macro replay: '{description}'")
         logger.info(f"📊 Total actions to execute: {len(actions)} / {total_actions}")
 
-        for offset, action in enumerate(actions):
-            step_index = start_from_step + offset
+        next_index = start_from_step
+        for position, action in enumerate(actions):
+            step_index = start_from_step + position
             step_number = step_index + 1
             action_type = action.get("action_type", action.get("type", "unknown"))
+            if step_index < next_index:
+                result.details["steps_skipped"] += 1
+                self.journal.append(
+                    "step", index=step_index, step=step_number, status="SKIPPED",
+                    action_type=action_type, action=self._journal_action(action),
+                )
+                continue
+            offset = result.steps_completed
+            next_index = plan.successor(step_index)
             completed_by_recovery = False
             verified_recoveries = []
-            next_action = all_actions[step_index + 1] if step_index + 1 < len(all_actions) else None
+            next_action = all_actions[next_index] if next_index < len(all_actions) else None
             self.journal.append(
                 "step",
                 index=step_index,
@@ -504,6 +525,33 @@ class MacroPlayer:
                 self._describe_action(action),
             )
 
+            if branch := plan.branches.get(step_index):
+                self.journal.append(
+                    "step", index=step_index, step=step_number, status="STARTED",
+                    action_type=action_type, action=self._journal_action(action),
+                )
+                choice, reason = await self._observe_branch(action, step_index)
+                if choice is None:
+                    status = "UNKNOWN_OUTCOME" if side_effect_executed else "BLOCKED"
+                    result.details.update(manual_review_required=True, failure_code="BRANCH_UNDETERMINED")
+                    self.journal.append(
+                        "step", index=step_index, step=step_number, status=status,
+                        action_type=action_type, reason=reason, failure_code="BRANCH_UNDETERMINED",
+                    )
+                    return self._failed_result(result, offset, reason, status=status)
+                next_index = branch.target(choice)
+                result.steps_completed += 1
+                result.last_verified_checkpoint = step_index
+                self.journal.append(
+                    "step", index=step_index, step=step_number, status="VERIFIED",
+                    action_type=action_type, action=self._journal_action(action),
+                )
+                continue
+
+            remaining_actions = (
+                [all_actions[index] for index in plan.recovery_indices(step_index, end_index)]
+                if plan.branches else all_actions[step_index:]
+            )
             guarded_tap = self._tap_readiness_for(action) is not None
             self.manual_review_reason = None
             while True:
@@ -544,7 +592,7 @@ class MacroPlayer:
                     "expected_pre_state": action.get("pre_state") or {},
                     "observed_state": current_state or {},
                     "last_verified_checkpoint": result.last_verified_checkpoint,
-                    "remaining_actions": all_actions[step_index:],
+                    "remaining_actions": remaining_actions,
                 }
                 divergence_artifacts = await self._capture_artifacts(
                     step_index, "divergence", current_state
@@ -677,7 +725,7 @@ class MacroPlayer:
                     "expected_pre_state": action.get("pre_state") or {},
                     "observed_state": failure_state or {},
                     "last_verified_checkpoint": result.last_verified_checkpoint,
-                    "remaining_actions": all_actions[step_index:],
+                    "remaining_actions": remaining_actions,
                 }
                 divergence_artifacts = await self._capture_artifacts(
                     step_index, "divergence", failure_state
@@ -797,7 +845,7 @@ class MacroPlayer:
                         "expected_pre_state": action.get("pre_state") or {},
                         "expected_post_state": post_state, "observed_state": observed or {},
                         "last_verified_checkpoint": result.last_verified_checkpoint,
-                        "remaining_actions": all_actions[step_index:],
+                        "remaining_actions": remaining_actions,
                     }
                     self.journal.append("divergence", **self.last_divergence, **artifacts)
                     if (self.on_mismatch == "recover" and not self._is_high_risk(action)
@@ -862,11 +910,21 @@ class MacroPlayer:
                 except OSError as exc:
                     self.journal.append("recovery_lesson_error", step_index=step_index, reason=str(exc))
             logger.info("✅ Step %s/%s verified", step_number, result.total_steps)
-            if offset < len(actions) - 1 and self.delay_between_actions:
+            if next_index < end_index and self.delay_between_actions:
                 await asyncio.sleep(self.delay_between_actions)
 
         result.status = "RECOVERED_AND_RESUMED" if recovered else "MACRO_SUCCESS"
         return result
+
+    async def _observe_branch(self, action: dict, step_index: int) -> tuple[BranchChoice | None, str]:
+        try:
+            state = await self.get_current_state_snapshot()
+        except Exception:
+            state = None
+        choice, reason = evaluate_branch(action["condition"], state)
+        artifacts = await self._capture_artifacts(step_index, "branch", state) if state is not None else {}
+        self.journal.append("branch_decision", index=step_index, taken=choice, reason=reason, **artifacts)
+        return choice, reason
 
     async def replay_macro(
         self,

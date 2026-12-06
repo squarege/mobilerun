@@ -80,6 +80,9 @@ class _TokenAuthMiddleware(BaseHTTPMiddleware):
         if not self.token:
             return await call_next(request)
         path = request.url.path
+        root_path = request.scope.get("root_path", "").rstrip("/")
+        if root_path and (path == root_path or path.startswith(root_path + "/")):
+            path = path[len(root_path):] or "/"
         if path == "/api/health":
             return await call_next(request)
 
@@ -89,6 +92,7 @@ class _TokenAuthMiddleware(BaseHTTPMiddleware):
                 response.set_cookie(
                     AUTH_COOKIE, self.token, httponly=True, samesite="lax",
                     secure=request.url.scheme == "https",
+                    path=root_path or "/",
                 )
                 response.headers["Cache-Control"] = "no-store"
                 response.headers["Referrer-Policy"] = "no-referrer"

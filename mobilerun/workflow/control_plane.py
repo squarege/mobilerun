@@ -12,12 +12,14 @@ import copy
 import json
 import time
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from mobilerun.capabilities import resolve_capabilities, workflow_capability_names
 from mobilerun.macro.action_spec import action_name, is_high_risk_action
 from mobilerun.macro.assertions import AssertionVerdict, evaluate_scoped_assertion
+from mobilerun.macro.branches import BRANCH_ACTION, compile_branches, evaluate_branch
 from mobilerun.macro.recovery_context import redact, step_intent
 from mobilerun.macro.state import MACRO_SCHEMA_VERSION
 from mobilerun.workflow.registry import RevisionConflict, WorkflowRegistry
@@ -46,6 +48,8 @@ def classify_node_kind(action: Dict[str, Any], action_specs: Dict[str, Any]) -> 
     if is_high_risk_action(action, action_specs):
         return "risk"
     kind = action_name(action)
+    if kind == BRANCH_ACTION:
+        return "branch"
     if kind in _ASSERT_ACTIONS:
         return "assert"
     if kind in _SUBFLOW_ACTIONS:
@@ -91,7 +95,11 @@ def describe_step_card(index: int, action: Dict[str, Any], action_specs: Dict[st
         or f"步骤 {index + 1}"
     )
     summary = ""
-    if kind == "assert_scoped_field":
+    if kind == BRANCH_ACTION:
+        condition = action.get("condition")
+        selector = condition.get("selector") if isinstance(condition, dict) else None
+        summary = f"判断控件是否存在 · {_selector_short(selector)}"
+    elif kind == "assert_scoped_field":
         vals = _expected_values_of(action)
         card = action.get("cardinality") or "unique"
         key = action.get("target_key") or _selector_short(action.get("item_selector")) or "目标控件"
@@ -154,6 +162,14 @@ def describe_step_card(index: int, action: Dict[str, Any], action_specs: Dict[st
         "max_refreshes": max_refreshes,
         "action": redact(action),
     }
+
+
+def describe_branches(actions: List[Dict[str, Any]]) -> list[dict[str, int]]:
+    """Render the same branch boundaries validated and used at runtime."""
+    try:
+        return [asdict(branch) for branch in compile_branches(actions).branches.values()]
+    except ValueError:
+        return []
 
 
 def _logistics_demo_template() -> Dict[str, Any]:
@@ -353,6 +369,7 @@ class WorkflowControlPlane:
             "completion_check": meta.get("completion_check") or {},
             "validation": report.as_dict(),
             "nodes": nodes,
+            "branches": describe_branches(actions),
             "draft_history": meta.get("draft_history") or [],
         }
 
@@ -546,7 +563,8 @@ class WorkflowControlPlane:
                         raise ControlPlaneError(
                             "SIDE_EFFECT_GUARD", "严禁削弱不可逆步骤的 side_effect 标记"
                         )
-                if "action_type" in updates and updates["action_type"] not in action_specs:
+                updated_kind = updates.get("action_type", action_name(step))
+                if updated_kind != BRANCH_ACTION and updated_kind not in action_specs:
                     raise ControlPlaneError(
                         "UNSUPPORTED_ACTION",
                         f"unsupported action_type {updates['action_type']!r} for enabled capabilities",
@@ -567,7 +585,7 @@ class WorkflowControlPlane:
                 if not isinstance(step, dict) or not step:
                     raise ControlPlaneError("INVALID_OP", "insert_step requires action object")
                 kind = action_name(step)
-                if kind not in action_specs:
+                if kind != BRANCH_ACTION and kind not in action_specs:
                     raise ControlPlaneError(
                         "UNSUPPORTED_ACTION",
                         f"unsupported action_type {kind!r} for enabled capabilities",
@@ -581,7 +599,7 @@ class WorkflowControlPlane:
                 step.setdefault("step_id", uuid.uuid4().hex)
                 if any(item.get("step_id") == step["step_id"] for item in actions):
                     raise ControlPlaneError("DUPLICATE_STEP_ID", "step_id must be unique within the workflow")
-                step.setdefault("pre_state", {"phone_state": {}, "nodes": []})
+                step.setdefault("pre_state", {} if kind == BRANCH_ACTION else {"phone_state": {}, "nodes": []})
                 step.setdefault("intent", step.get("label") or step_intent(redact(step)))
                 step.setdefault("notes", "")
                 step.setdefault("recovery_notes", [])
@@ -688,6 +706,7 @@ class WorkflowControlPlane:
             "validation": validation,
             "affected_indices": affected,
             "nodes": nodes,
+            "branches": describe_branches(new_macro["actions"]),
             "diff": diff,
             "operations": operations,
         }
@@ -812,6 +831,8 @@ class WorkflowControlPlane:
             if sid not in base_by_id:
                 step_statuses[idx] = "added"
                 line = f"新增步骤 {idx + 1} [{title}]（类型：{action_name(act)}）"
+                if action_name(act) == BRANCH_ACTION:
+                    line += f"，否则入口 {act.get('else_step_id')}，汇合步骤 {act.get('join_step_id')}"
                 summary_lines.append(line)
                 changes.append({"index": idx, "step_id": sid, "change": "added", "summary": line})
                 continue
@@ -846,6 +867,9 @@ class WorkflowControlPlane:
                 ("refresh_retries", "刷新重试上限"),
                 ("cardinality", "多目标策略"),
                 ("target_key", "目标标识"),
+                ("condition", "分支条件"),
+                ("else_step_id", "否则入口"),
+                ("join_step_id", "汇合步骤"),
                 ("text", "输入文本"),
                 ("label", "步骤名称"),
             ):
@@ -920,7 +944,7 @@ class WorkflowControlPlane:
         base_version: Optional[int] = None,
         custom_cases: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Run deterministic zero-LLM positive/negative simulation against an assertion step."""
+        """Run deterministic simulation against an assertion or conditional step."""
         target_meta = self.registry.inspect(workflow_id, version)
         target_macro = self.registry._read_json(Path(target_meta["macro_path"]))
         actions = target_macro.get("actions") or []
@@ -928,10 +952,10 @@ class WorkflowControlPlane:
             raise ControlPlaneError("INDEX_OUT_OF_RANGE", f"step index out of range: {step_index}")
         action = actions[step_index]
         kind = action_name(action)
-        if kind not in {"assert_scoped_field", "verify_order_status"}:
+        if kind not in {"assert_scoped_field", "verify_order_status", BRANCH_ACTION}:
             raise ControlPlaneError(
                 "NOT_AN_ASSERTION",
-                f"步骤 {step_index + 1} ({kind}) 不是可模拟的断言节点",
+                f"步骤 {step_index + 1} ({kind}) 不是可模拟的断言或条件节点",
             )
 
         def render_for_simulation(raw: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -944,6 +968,9 @@ class WorkflowControlPlane:
         def evaluate(rendered: Dict[str, Any], state: Dict[str, Any] | None) -> AssertionVerdict:
             if action_name(rendered) == "assert_scoped_field":
                 return evaluate_scoped_assertion(rendered, state)
+            if action_name(rendered) == BRANCH_ACTION:
+                choice, reason = evaluate_branch(rendered["condition"], state)
+                return AssertionVerdict(choice is not None, choice.upper() if choice else "BRANCH_UNDETERMINED", reason)
 
             from mobilerun.capabilities.broker_inspection.actions import observe_order_status
 
@@ -975,7 +1002,20 @@ class WorkflowControlPlane:
                 "target_key": targets[0] if targets else "",
                 "expected_values": _expected_values_of(eval_target),
             }
-        cases = custom_cases or self._build_default_sim_cases(fixture_action)
+        if custom_cases is not None:
+            cases = custom_cases
+        elif kind == BRANCH_ACTION:
+            condition = eval_target["condition"]
+            phone = {"package": condition["package"]}
+            anchor, selector = condition["page_anchor"], condition["selector"]
+            nodes = [anchor] if anchor == selector else [anchor, selector]
+            cases = [
+                {"id": "found", "title": "页面锚点和目标可见", "state": {"phone_state": phone, "nodes": nodes}},
+                {"id": "absent", "title": "仅页面锚点可见", "state": {"phone_state": phone, "nodes": [anchor]}},
+                {"id": "unavailable", "title": "页面观测不可用", "state": {"phone_state": phone, "nodes": []}},
+            ]
+        else:
+            cases = self._build_default_sim_cases(fixture_action)
         results: List[Dict[str, Any]] = []
         for case in cases:
             state = case.get("state")
@@ -1262,6 +1302,11 @@ class WorkflowControlPlane:
                     rec["failure_code"] = ev["failure_code"]
                 if ev.get("reason"):
                     rec["reason"] = ev["reason"]
+            elif et == "branch_decision":
+                rec["branch_taken"] = ev.get("taken")
+                rec["reason"] = ev.get("reason")
+                if ev.get("screenshot_path"):
+                    rec["screenshots"]["branch"] = ev["screenshot_path"]
             elif et == "observation":
                 phase = ev.get("phase") or "pre"
                 if ev.get("screenshot_path"):

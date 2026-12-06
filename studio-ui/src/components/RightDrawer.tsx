@@ -34,6 +34,7 @@ interface RightDrawerProps {
   onApplyProposal: (chatId: string, proposal: AgentProposalResponse) => Promise<void>;
   onDiscardProposal: (chatId: string) => void;
   onPatchStep: (operations: PatchOperation[], rationale: string) => Promise<boolean>;
+  onEditBranch: (index: number) => void;
   onSelectRun: (runId: string) => Promise<void>;
   busy: boolean;
 }
@@ -52,6 +53,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   onApplyProposal,
   onDiscardProposal,
   onPatchStep,
+  onEditBranch,
   onSelectRun,
   busy,
 }) => {
@@ -339,6 +341,18 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                   />
                 </div>
 
+                {step.node_kind === "branch" && (
+                  <div className="field">
+                    <label>条件分支与汇合</label>
+                    <div>{step.summary}</div>
+                    {isDraft && (
+                      <button type="button" className="btn sm" disabled={busy} onClick={() => onEditBranch(step.index)}>
+                        配置条件分支
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {step.node_kind === "assert" && (
                   <>
                     <div className="field">
@@ -518,8 +532,8 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
               )}
             </div>
 
-            <h4 style={{ margin: "14px 0 8px", fontSize: 13 }}>2. 断言正/反例确定性模拟（零 LLM）</h4>
-            {step && (step.action_type === "assert_scoped_field" || step.action_type === "verify_order_status") ? (
+            <h4 style={{ margin: "14px 0 8px", fontSize: 13 }}>2. 断言与分支模拟</h4>
+            {step && ["assert_scoped_field", "verify_order_status", "if_else"].includes(step.action_type) ? (
               <>
                 <button
                   type="button"
@@ -528,7 +542,9 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                   onClick={handleRunSim}
                   style={{ marginBottom: 10 }}
                 >
-                  {simLoading ? "模拟中..." : `运行 #${step.index + 1} [${step.title}] 正/反例校验`}
+                  {simLoading ? "模拟中..." : step.node_kind === "branch"
+                    ? `模拟第 ${step.index + 1} 步的分支`
+                    : `运行 #${step.index + 1} [${step.title}] 正/反例校验`}
                 </button>
                 {simError && <div className="banner rose">{simError}</div>}
                 {simResult &&
@@ -561,7 +577,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                   ))}
               </>
             ) : (
-              <div className="banner">请先在画布中点选一个「检查核对」断言节点以运行正/反例模拟。</div>
+              <div className="banner">选择一个断言或条件分支来模拟。</div>
             )}
 
             <h4 style={{ margin: "14px 0 8px", fontSize: 13 }}>3. 试跑记录与分步证据</h4>

@@ -10,6 +10,8 @@ import {
 export interface PlusEdgeData extends Record<string, unknown> {
   insertIndex: number;
   canInsert: boolean;
+  choice?: "then" | "else";
+  taken?: boolean;
   onRequestInsert: (insertIndex: number, anchorX: number, anchorY: number) => void;
 }
 
@@ -41,8 +43,18 @@ export const PlusEdge: React.FC<EdgeProps<PlusFlowEdge>> = ({
         id={id}
         path={edgePath}
         markerEnd={markerEnd}
-        style={{ stroke: "#94a3b8", strokeWidth: 2 }}
+        style={{ stroke: data?.taken ? "#2563eb" : "#94a3b8", strokeWidth: data?.taken ? 3 : 2 }}
       />
+      {data?.choice && (
+        <EdgeLabelRenderer>
+          <span
+            className={`branch-edge-label${data.taken ? " branch-edge-taken" : ""}`}
+            style={{ transform: `translate(-50%, -50%) translate(${labelX + (data.choice === "then" ? -18 : 18)}px,${labelY}px)` }}
+          >
+            {data.choice === "then" ? "满足" : "否则"}
+          </span>
+        </EdgeLabelRenderer>
+      )}
       {data?.canInsert && (
         <EdgeLabelRenderer>
           <div

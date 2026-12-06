@@ -178,6 +178,7 @@ class StudioPatchAgent:
             "affected_indices": preview["affected_indices"],
             "diff": preview["diff"],
             "preview_nodes": preview["nodes"],
+            "preview_branches": preview["branches"],
         }
 
     async def _ask_llm(

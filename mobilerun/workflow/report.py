@@ -179,7 +179,14 @@ def _build_pages(
             continue
 
         page = None
-        if name == "observation":
+        if name == "branch_decision":
+            page = bucket(int(event["index"]) + 1)
+            if page is not None:
+                choice = {"then": "满足", "else": "否则"}.get(event.get("taken"), "待人工核对")
+                _detail(page, "分支结果", choice)
+                _detail(page, "判断依据", event.get("reason"))
+                _image(page, asset(event.get("screenshot_path")), "条件判断时的屏幕")
+        elif name == "observation":
             page = bucket(current)
             if page is not None:
                 phase = "前置" if event.get("phase") == "pre" else "后置"

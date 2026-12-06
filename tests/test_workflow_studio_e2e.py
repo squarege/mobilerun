@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import urljoin
 
 from click.testing import CliRunner
+from starlette.applications import Starlette
+from starlette.routing import Mount
 from starlette.testclient import TestClient
 
 from mobilerun.capabilities import resolve_capabilities
@@ -396,6 +400,47 @@ def test_studio_http_control_plane_agent_guardrails_publish_and_rollback_e2e(tmp
     assert rb.status_code == 200
     assert rb.json()["active_version"] == 1
     assert rb.json()["version"] == 1
+
+
+def test_studio_login_assets_and_drafts_under_a_forwarded_path(tmp_path):
+    prefix = "/proxy/8765"
+    app = create_studio_app(tmp_path, startup_token="test-proxy-session")
+    forwarded = Starlette(routes=[Mount(prefix, app)])
+    with TestClient(forwarded, base_url="https://testserver") as client:
+        health = client.get(prefix + "/api/health")
+        assert health.status_code == 200
+        assert health.json()["ui_built"] is True
+        denied = client.get(prefix + "/api/workflows")
+        assert denied.status_code == 401
+        assert denied.json()["error"] == "UNAUTHORIZED"
+
+        login = client.get(prefix + "/", params={"token": "test-proxy-session"}, follow_redirects=False)
+        assert login.status_code == 302
+        cookie = login.headers["set-cookie"].lower()
+        assert f"path={prefix}" in cookie
+        assert "secure" in cookie and "httponly" in cookie
+        index = client.get(urljoin(str(login.request.url), login.headers["location"]))
+        assert index.status_code == 200
+        assert index.url.path == prefix + "/"
+        assets = re.findall(r'(?:src|href)="(\./assets/[^"]+)"', index.text)
+        assert len(assets) == 2
+        for asset in assets:
+            response = client.get(urljoin(str(index.url), asset))
+            assert response.status_code == 200
+            assert response.headers["content-type"].split(";")[0] in {
+                "application/javascript", "text/javascript", "text/css",
+            }
+
+        api = prefix + "/api/workflows"
+        created = client.post(api, json={"id": "preview-check", "template": "blank"})
+        assert created.status_code == 201
+        revision = created.json()["revision"]
+        patched = client.post(api + "/preview-check/versions/1/patch", json={
+            "revision": revision,
+            "operations": [{"op": "update_step", "index": 0, "fields": {"label": "sandbox check"}}],
+        })
+        assert patched.status_code == 200
+        assert client.get(api + "/preview-check").json()["nodes"][0]["title"] == "sandbox check"
 
 
 def test_cli_draft_and_rollback_share_identical_control_plane(tmp_path):

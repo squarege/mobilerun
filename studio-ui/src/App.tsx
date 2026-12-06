@@ -14,9 +14,11 @@ import {
   type NodeTypes,
 } from "@xyflow/react";
 import { api } from "./api";
+import { BranchEditor } from "./components/BranchEditor";
 import { PlusEdge, type PlusFlowEdge } from "./components/PlusEdge";
 import { RightDrawer, type ChatItem } from "./components/RightDrawer";
 import { SidePanel } from "./components/SidePanel";
+import { BRANCHED_WIDTH, layoutFlow, STEP_HEIGHT, STEP_WIDTH } from "./flowLayout";
 import {
   AppendNode,
   StepNode,
@@ -43,27 +45,31 @@ const edgeTypes: EdgeTypes = {
   plusEdge: PlusEdge,
 };
 
-const STEP_WIDTH = 304;
-const STEP_HEIGHT = 134;
-const STEP_SPACING = 176;
 const NODE_ORIGIN: NodeOrigin = [0.5, 0];
 
-function CanvasViewport({ workflowKey }: { workflowKey: string }) {
+function CanvasViewport({ workflowKey, contentWidth }: { workflowKey: string; contentWidth: number }) {
   const width = useStore((state) => state.width);
   const { getViewport, setViewport, viewportInitialized } = useReactFlow();
-  const previous = useRef<{ width: number; workflowKey: string } | null>(null);
+  const previous = useRef<{ width: number; workflowKey: string; contentWidth: number; fitZoom: number } | null>(null);
 
   useLayoutEffect(() => {
     if (!viewportInitialized || width <= 0) return;
     const last = previous.current;
-    previous.current = { width, workflowKey };
-    if (last?.workflowKey !== workflowKey) {
-      void setViewport({ x: width / 2, y: 72, zoom: Math.min(1, (width - 16) / STEP_WIDTH) });
+    const fitZoom = Math.max(0.05, Math.min(1, (width - 16) / contentWidth));
+    previous.current = { width, workflowKey, contentWidth, fitZoom };
+    if (last?.workflowKey !== workflowKey || last.contentWidth !== contentWidth) {
+      void setViewport({ x: width / 2, y: 72, zoom: fitZoom });
     } else if (width !== last.width) {
       const viewport = getViewport();
-      void setViewport({ ...viewport, x: viewport.x + (width - last.width) / 2 });
+      const zoom = Math.abs(viewport.zoom - last.fitZoom) < 0.001 ? fitZoom : viewport.zoom;
+      const scale = zoom / viewport.zoom;
+      void setViewport({
+        x: width / 2 + (viewport.x - last.width / 2) * scale,
+        y: 72 + (viewport.y - 72) * scale,
+        zoom,
+      });
     }
-  }, [getViewport, setViewport, viewportInitialized, width, workflowKey]);
+  }, [contentWidth, getViewport, setViewport, viewportInitialized, width, workflowKey]);
 
   return null;
 }
@@ -102,6 +108,11 @@ export default function App() {
     insertIndex: number;
     x: number;
     y: number;
+  } | null>(null);
+  const [branchEditor, setBranchEditor] = useState<{
+    index: number;
+    revision: string;
+    action?: Record<string, unknown>;
   } | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newWfId, setNewWfId] = useState("logistics-waybill-check");
@@ -490,51 +501,79 @@ export default function App() {
   const liveTrialAllowed = workflow?.validation.valid
     && !workflow.capabilities.includes("broker_inspection")
     && !workflow.nodes.some((node) => node.node_kind === "risk");
+  const displayedBranches = previewProposal?.proposal.preview_branches ?? workflow?.branches;
+  const canInsertBranch = (index: number) =>
+    workflow?.status === "draft"
+    && workflow.nodes.length >= index + 2
+    && !(workflow.branches ?? []).some((branch) => index > branch.index && index <= branch.join_index)
+    && workflow.nodes[index]?.node_kind !== "branch";
+
+  const openBranchEditor = (index: number, action?: Record<string, unknown>) => {
+    if (workflow?.status !== "draft") return;
+    setInsertPopup(null);
+    setBranchEditor({ index, action, revision: workflow.revision });
+  };
+
+  const handleSaveBranch = async (fields: Record<string, unknown>) => {
+    if (!workflow || !branchEditor || branchEditor.revision !== workflow.revision) return false;
+    const { index, action } = branchEditor;
+    const operation: PatchOperation = action
+      ? { op: "update_step", index, fields }
+      : { op: "insert_step", index, action: { ...fields, action_type: "if_else", label: "条件分支", pre_state: {} } };
+    if (!(await handlePatch([operation], "保存条件分支", "tester", branchEditor.revision))) return false;
+    setSelectedStepIndex(index);
+    setDrawerTab("inspector");
+    if (window.innerWidth > 800) setRightCollapsed(false);
+    return true;
+  };
 
   const { flowNodes, flowEdges } = useMemo(() => {
     if (!workflow) return { flowNodes: [], flowEdges: [] };
     const displaySteps = previewProposal?.proposal.preview_nodes || workflow.nodes;
     const previewIndices = new Set(previewProposal?.proposal.affected_indices || []);
     const isDraft = workflow.status === "draft";
+    const layout = layoutFlow(displaySteps.length, displayedBranches ?? []);
+    const joinIndices = new Set(displayedBranches?.map((branch) => branch.join_index));
+    const evidenceByIndex = new Map(matchingRun?.steps.map((step) => [step.index, step]));
     const nodesOut: Array<StepFlowNode | AppendFlowNode> = displaySteps.map((step, idx) => ({
       id: `step-${idx}`,
       type: "stepNode",
-      position: { x: 0, y: idx * STEP_SPACING },
+      position: layout.positions[idx],
       style: { width: STEP_WIDTH, height: STEP_HEIGHT },
       draggable: false,
       data: {
         step,
         selected: selectedStepIndex === idx,
         previewHit: previewIndices.has(idx),
+        isJoin: joinIndices.has(idx),
         diffState: diff?.step_statuses?.[String(idx)],
         mode,
-        runEvidence: matchingRun?.steps.find((s) => s.index === idx),
+        runEvidence: evidenceByIndex.get(idx),
         onSelect: (index: number) => setSelectedStepIndex(index),
       },
     }));
 
-    const edgesOut: PlusFlowEdge[] = [];
-    for (let i = 0; i < displaySteps.length - 1; i++) {
-      edgesOut.push({
-        id: `edge-${i}-${i + 1}`,
-        source: `step-${i}`,
-        target: `step-${i + 1}`,
+    const edgesOut: PlusFlowEdge[] = layout.links.map((link) => ({
+        id: `edge-${link.from}-${link.to}-${link.choice ?? "next"}`,
+        source: `step-${link.from}`,
+        target: `step-${link.to}`,
         type: "plusEdge",
         markerEnd: { type: MarkerType.ArrowClosed, color: "#64748b" },
         data: {
-          insertIndex: i + 1,
-          canInsert: mode === "edit" && isDraft && !previewProposal,
+          insertIndex: link.insertIndex ?? link.to,
+          canInsert: link.insertIndex !== undefined && mode === "edit" && isDraft && !previewProposal,
+          choice: link.choice,
+          taken: Boolean(link.choice && mode === "run" && evidenceByIndex.get(link.from)?.branch_taken === link.choice),
           onRequestInsert: (insertIndex, x, y) => setInsertPopup({ insertIndex, x, y }),
         },
-      });
-    }
+    }));
 
     if (mode === "edit" && isDraft && !previewProposal) {
       const appendIdx = displaySteps.length;
       nodesOut.push({
         id: "append-node",
         type: "appendNode",
-        position: { x: 0, y: appendIdx * STEP_SPACING },
+        position: layout.appendPosition,
         draggable: false,
         data: {
           onAppend: (x, y) => setInsertPopup({ insertIndex: appendIdx, x, y }),
@@ -556,7 +595,7 @@ export default function App() {
     }
 
     return { flowNodes: nodesOut, flowEdges: edgesOut };
-  }, [workflow, previewProposal, selectedStepIndex, diff, mode, matchingRun]);
+  }, [workflow, previewProposal, displayedBranches, selectedStepIndex, diff, mode, matchingRun]);
 
   return (
     <div className="studio-shell" onClick={() => setInsertPopup(null)}>
@@ -755,6 +794,9 @@ export default function App() {
             <span className="legend-chip">
               <i style={{ background: "var(--risk)" }} /> 高风险副作用
             </span>
+            {!!displayedBranches?.length && (
+              <span className="legend-chip"><i style={{ background: "var(--branch)" }} /> 条件分支</span>
+            )}
             {toast && (
               <span className={`pill ${toast.cls === "emerald" ? "assert" : toast.cls === "rose" ? "risk" : "amber"}`}>
                 {toast.text}
@@ -777,7 +819,10 @@ export default function App() {
               nodesConnectable={false}
               proOptions={{ hideAttribution: true }}
             >
-              <CanvasViewport workflowKey={`${workflow.id}:${workflow.version}`} />
+              <CanvasViewport
+                workflowKey={`${workflow.id}:${workflow.version}`}
+                contentWidth={displayedBranches?.length ? BRANCHED_WIDTH : STEP_WIDTH}
+              />
               <Background variant={BackgroundVariant.Dots} gap={20} size={1.2} color="#cbd5e1" />
               <Controls showInteractive={false} />
               <MiniMap nodeStrokeWidth={3} zoomable pannable />
@@ -823,6 +868,7 @@ export default function App() {
             onApplyProposal={handleApplyProposal}
             onDiscardProposal={handleDiscardProposal}
             onPatchStep={handlePatch}
+            onEditBranch={(index) => openBranchEditor(index, workflow?.nodes[index]?.action)}
             onSelectRun={handleSelectRun}
             busy={busy}
           />
@@ -892,7 +938,28 @@ export default function App() {
           >
             ⏳ 插入等待步骤
           </button>
+          <button
+            type="button"
+            className="btn insert-branch-button"
+            disabled={!canInsertBranch(insertPopup.insertIndex)}
+            title="分支后需要至少一个路径步骤和一个汇合步骤"
+            onClick={() => openBranchEditor(insertPopup.insertIndex)}
+          >
+            ◇ 插入条件分支
+          </button>
         </div>
+      )}
+
+      {workflow && branchEditor && (
+        <BranchEditor
+          steps={workflow.nodes}
+          startingIndex={branchEditor.index + (branchEditor.action ? 1 : 0)}
+          action={branchEditor.action}
+          packageName={String(workflow.entry_check.package ?? "")}
+          busy={busy}
+          onSave={handleSaveBranch}
+          onCancel={() => setBranchEditor(null)}
+        />
       )}
 
       {/* Create Workflow Modal */}

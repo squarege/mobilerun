@@ -19,6 +19,7 @@ from filelock import FileLock, Timeout
 
 from mobilerun.capabilities import resolve_capabilities, workflow_capability_names
 from mobilerun.macro.action_spec import action_name, is_high_risk_action
+from mobilerun.macro.branches import BRANCH_ACTION, compile_branches
 from mobilerun.macro.contracts import RunResult
 from mobilerun.macro.recovery_context import redact, step_intent
 from mobilerun.macro.replay import MacroPlayer
@@ -186,6 +187,10 @@ class WorkflowRegistry:
                 errors.append(f"step {index}: action must be an object")
                 continue
             action_type = action_name(action)
+            if action_type == BRANCH_ACTION:
+                if is_high_risk_action(action, action_specs):
+                    errors.append(f"step {index}: a conditional step only observes UI state")
+                continue
             spec = action_specs.get(action_type)
             if spec is None:
                 errors.append(f"step {index}: unsupported action type {action_type!r} for enabled capabilities")
@@ -210,6 +215,14 @@ class WorkflowRegistry:
                 warnings.append(f"step {index}: pre_state contains no matchable evidence")
             if action_type == "input_text" and "text" not in action:
                 warnings.append(f"step {index}: input_text contains a fixed value")
+
+        if all(isinstance(action, dict) for action in actions):
+            try:
+                plan = compile_branches(actions)
+                if plan.branches and (metadata.get("policy") or {}).get("on_divergence") == "agent":
+                    errors.append("branched workflows use stop or scoped recovery on divergence")
+            except ValueError as exc:
+                errors.append(str(exc))
 
         return ValidationReport(
             workflow_id=workflow_id,

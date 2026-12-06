@@ -1,4 +1,10 @@
-export type NodeKind = "subflow" | "act" | "assert" | "risk";
+export type NodeKind = "subflow" | "act" | "assert" | "risk" | "branch";
+
+export interface WorkflowBranch {
+  index: number;
+  else_index: number;
+  join_index: number;
+}
 
 export interface StepCard {
   index: number;
@@ -51,6 +57,7 @@ export interface WorkflowDetail {
   completion_check: Record<string, unknown>;
   validation: ValidationReport;
   nodes: StepCard[];
+  branches: WorkflowBranch[];
   draft_history: Array<{
     ts: number;
     actor: string;
@@ -111,6 +118,7 @@ export interface AgentProposalResponse {
   affected_indices?: number[];
   diff?: SemanticDiff;
   preview_nodes?: StepCard[];
+  preview_branches?: WorkflowBranch[];
 }
 
 export interface SimulationStage {
@@ -165,6 +173,7 @@ export interface RunStepEvidence {
   status: string;
   action_type: string | null;
   failure_code: string | null;
+  branch_taken?: "then" | "else" | null;
   reason: string | null;
   observed_value: string | null;
   expected_values: string[] | null;
