@@ -308,6 +308,150 @@ def build_audit_row(run_dir: str | Path) -> dict[str, Any]:
     }
 
 
+def build_merged_audit_row(
+    run_dirs: Iterable[str | Path],
+    *,
+    broker_name: str | None = None,
+    extra_notes: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Merge multi-stage inspection runs (place / cancel / verify) into one broker row."""
+    resolved_dirs = [Path(item) for item in run_dirs if item and Path(item).is_dir()]
+    if not resolved_dirs:
+        notes = list(extra_notes) or ["未产生任何阶段运行记录"]
+        return {
+            "broker": broker_name or "—",
+            "connectivity": "—",
+            "ksgt": "—",
+            "funds": "—",
+            "order": "—",
+            "cancel": "—",
+            "conclusion": "失败",
+            "notes": notes,
+            "run_id": "",
+            "run_dir": "",
+            "run_dirs": [],
+            "status": "FAILED",
+            "evidence": {"funds": [], "order": [], "cancel": [], "interruption": []},
+        }
+    if len(resolved_dirs) == 1 and not extra_notes:
+        row = build_audit_row(resolved_dirs[0])
+        if broker_name:
+            row["broker"] = broker_name
+        row["run_dirs"] = [str(resolved_dirs[0])]
+        return row
+
+    manifests = [_read_json(path / "manifest.json", {}) for path in resolved_dirs]
+    results = [_read_json(path / "result.json", {}) for path in resolved_dirs]
+    all_events: list[dict[str, Any]] = []
+    merged_evidence: dict[str, list[dict[str, str]]] = {
+        "funds": [],
+        "order": [],
+        "cancel": [],
+        "interruption": [],
+    }
+    for run_dir in resolved_dirs:
+        evts = _events(run_dir)
+        all_events.extend(evts)
+        stage_evidence = _evidence_screenshots(run_dir, evts)
+        for category, items in stage_evidence.items():
+            for item in items:
+                tagged = {**item, "run_dir": str(run_dir)}
+                if not any(
+                    existing.get("run_dir") == tagged["run_dir"]
+                    and existing.get("path") == tagged["path"]
+                    for existing in merged_evidence[category]
+                ):
+                    merged_evidence[category].append(tagged)
+
+    resolved_broker = broker_name
+    if not resolved_broker:
+        for manifest in manifests:
+            params = manifest.get("parameters") or {}
+            resolved_broker = (
+                params.get("broker_name")
+                or params.get("broker_id")
+                or manifest.get("workflow_id")
+            )
+            if resolved_broker:
+                break
+    resolved_broker = resolved_broker or "—"
+
+    funds, _ = _funds(all_events)
+    connectivity, session_recovered = _connectivity(all_events)
+    order = _column(all_events, "order_status_verification", "pending")
+    cancel = _column(all_events, "order_status_verification", "cancelled")
+    route = _route(all_events)
+
+    statuses = [res.get("status") for res in results if res.get("status")]
+    manual_review = any(
+        (res.get("details") or {}).get("manual_review_required") is True for res in results
+    )
+    if any(s == "UNKNOWN_OUTCOME" for s in statuses):
+        overall_status = "UNKNOWN_OUTCOME"
+    elif any(s in {"INFRASTRUCTURE_ERROR", "BLOCKED", "FAILED", "CANCELLED"} for s in statuses):
+        overall_status = next(
+            s for s in statuses if s in {"INFRASTRUCTURE_ERROR", "BLOCKED", "FAILED", "CANCELLED"}
+        )
+    elif statuses:
+        overall_status = statuses[-1]
+    else:
+        overall_status = None
+
+    notes = _abnormal_notes(all_events, connectivity, route, funds, order, cancel, overall_status)
+    for res in results:
+        if (res.get("details") or {}).get("manual_review_required") is True and res.get(
+            "failure_reason"
+        ):
+            notes.append(str(res["failure_reason"]))
+    if session_recovered:
+        notes.append("会话恢复：首次券商会话未建立，恢复重试后成功")
+    for note in extra_notes:
+        if note and note not in notes:
+            notes.append(note)
+
+    inferred_unknown = _side_effect_unknown(all_events, overall_status)
+    if inferred_unknown:
+        notes.append("副作用结果：未知，已执行高风险动作但未完成后续核验")
+
+    if inferred_unknown or (overall_status == "UNKNOWN_OUTCOME" and cancel != "通过"):
+        conclusion = "未知"
+    elif overall_status == "UNKNOWN_OUTCOME" and cancel == "通过":
+        conclusion = "警告"
+    elif manual_review:
+        conclusion = "警告"
+    elif overall_status in {"INFRASTRUCTURE_ERROR", "BLOCKED", "FAILED", "CANCELLED"}:
+        conclusion = "失败"
+    elif any(value == "失败" for value in (connectivity, funds, order, cancel)):
+        conclusion = "失败"
+    elif any(value == "警告" for value in (funds,)):
+        conclusion = "警告"
+    elif all(value in {"通过", "是"} for value in (connectivity, funds, order, cancel)):
+        conclusion = "PASS"
+    else:
+        conclusion = "—"
+
+    run_ids = [
+        manifest.get("run_id", path.name)
+        for manifest, path in zip(manifests, resolved_dirs, strict=True)
+    ]
+    return {
+        "broker": resolved_broker,
+        "connectivity": connectivity,
+        "ksgt": route,
+        "funds": funds,
+        "order": order,
+        "cancel": cancel,
+        "conclusion": conclusion,
+        "notes": list(dict.fromkeys(notes)),
+        "run_id": run_ids[-1],
+        "run_ids": run_ids,
+        "run_dir": str(resolved_dirs[-1]),
+        "run_dirs": [str(path) for path in resolved_dirs],
+        "status": overall_status,
+        "evidence": merged_evidence,
+    }
+
+
 def collect_audit_rows(
     workflows_root: str | Path, refs: Iterable[tuple[str, str | None]]
 ) -> list[dict[str, Any]]:
@@ -328,16 +472,17 @@ def collect_audit_rows(
 def _latest_finished_at(rows: list[dict[str, Any]]) -> float | None:
     stamps = []
     for row in rows:
-        run_dir = row.get("run_dir")
-        if not run_dir:
-            continue
-        try:
-            manifest = json.loads((Path(run_dir) / "manifest.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        finished = manifest.get("finished_at")
-        if isinstance(finished, (int, float)):
-            stamps.append(float(finished))
+        candidate_dirs = row.get("run_dirs") or ([row["run_dir"]] if row.get("run_dir") else [])
+        for run_dir in candidate_dirs:
+            if not run_dir:
+                continue
+            try:
+                manifest = json.loads((Path(run_dir) / "manifest.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            finished = manifest.get("finished_at")
+            if isinstance(finished, (int, float)):
+                stamps.append(float(finished))
     return max(stamps) if stamps else None
 
 
@@ -381,7 +526,8 @@ def generate_audit_report(rows: list[dict[str, Any]], output: str | Path) -> Pat
         ):
             images = []
             for item in (row.get("evidence") or {}).get(category, []):
-                data_uri = _screenshot_data_uri(Path(row["run_dir"]), item["path"])
+                shot_root = Path(item.get("run_dir") or row["run_dir"])
+                data_uri = _screenshot_data_uri(shot_root, item["path"])
                 if data_uri:
                     images.append(
                         f"<figure><img src='{data_uri}' alt='{html.escape(item['label'])}'><figcaption>{html.escape(item['label'])}</figcaption></figure>"
@@ -391,7 +537,8 @@ def generate_audit_report(rows: list[dict[str, Any]], output: str | Path) -> Pat
             )
         interruption_images = []
         for item in (row.get("evidence") or {}).get("interruption", []):
-            data_uri = _screenshot_data_uri(Path(row["run_dir"]), item["path"])
+            shot_root = Path(item.get("run_dir") or row["run_dir"])
+            data_uri = _screenshot_data_uri(shot_root, item["path"])
             if data_uri:
                 interruption_images.append(
                     f"<figure><img src='{data_uri}' alt='中断时截图'><figcaption>中断时截图</figcaption></figure>"

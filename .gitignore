@@ -54,3 +54,4 @@ test/
 # agent-test-flows generated run reports
 agent-test-flows/reports/
 config/broker_profiles.yaml
+config/schedules.yaml

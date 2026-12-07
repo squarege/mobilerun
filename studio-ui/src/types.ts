@@ -195,3 +195,161 @@ export interface DeviceInfo {
   state: string;
   error?: string;
 }
+
+export interface TrialInfo {
+  trial_id: string;
+  workflow_id: string;
+  version: number;
+  device: string;
+  status: string;
+  interrupted?: boolean;
+  started_at: number;
+  finished_at?: number | null;
+  run_id?: string | null;
+  failure_reason?: string | null;
+  steps_completed?: number | null;
+  total_steps?: number | null;
+  log_count?: number;
+}
+
+export interface TrialLogEntry {
+  trial_id: string;
+  seq: number;
+  ts: number;
+  level: string;
+  logger: string;
+  message: string;
+}
+
+export interface TrialLogsResponse {
+  trial: TrialInfo;
+  logs: TrialLogEntry[];
+  next_seq: number;
+}
+
+export interface BrokerProfileMeta {
+  id: string;
+  broker_name: string;
+  stock_code: string;
+}
+
+export interface ScheduleNotifierConfig {
+  enabled: boolean;
+  module_path: string;
+  summary_groups: string[];
+  alert_groups: string[];
+  users: string[];
+}
+
+export interface BrokerStagePlaceConfig {
+  time: string;
+  cutoff: string;
+  workflow_id: string;
+  on_divergence: "stop" | "recover";
+  per_broker_timeout_s: number;
+}
+
+export interface BrokerStageCancelConfig {
+  prewarm_time: string;
+  time: string;
+  cutoff: string;
+  workflow_id: string;
+  on_divergence: "stop" | "recover";
+  per_broker_timeout_s: number;
+  defer_unready_once: boolean;
+}
+
+export interface BrokerStageVerifyConfig {
+  time: string;
+  run_after_cancel: boolean;
+  workflow_id: string;
+  on_divergence: "stop" | "recover";
+  per_broker_timeout_s: number;
+}
+
+export interface WorkflowScheduleJob {
+  workflow_id: string;
+  on_divergence: "stop" | "recover";
+  params: Record<string, string>;
+  timeout_s: number;
+}
+
+export interface ScheduleItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  kind: "staged_broker_inspection" | "workflow";
+  device: string;
+  calendar: "cn_trading_day" | "daily" | "weekday" | "sunday";
+  exclude_dates: string[];
+  include_dates: string[];
+  preflight: {
+    doctor: boolean;
+    auto_recover_portal: boolean;
+    wake_screen: boolean;
+  };
+  safety: {
+    only_active_version: boolean;
+    pause_on_unknown_outcome: boolean;
+  };
+  brokers?: string[];
+  stages?: {
+    place: BrokerStagePlaceConfig;
+    cancel: BrokerStageCancelConfig;
+    verify: BrokerStageVerifyConfig;
+  };
+  time?: string;
+  jobs?: WorkflowScheduleJob[];
+}
+
+export interface SchedulesConfig {
+  timezone: string;
+  profile_path: string;
+  notifier: ScheduleNotifierConfig;
+  schedules: ScheduleItem[];
+}
+
+export interface SchedulerDaemonStatus {
+  running: boolean;
+  pid: number | null;
+  host?: string | null;
+  started_at?: number | null;
+  updated_at?: number | null;
+  config_path?: string | null;
+}
+
+export interface ScheduleRuntimeState {
+  paused_for_review: boolean;
+  pause_reason?: string | null;
+  paused_at?: number | null;
+  paused_brokers?: string[];
+  next_day?: string | null;
+  last_run?: { date: string; stage?: string; status: string; ts: number } | null;
+}
+
+export interface ScheduleBatchBrokerRecord {
+  broker_id: string;
+  broker_name: string;
+  place?: { status: string; placed?: boolean; failure_reason?: string | null; run_id?: string | null } | null;
+  cancel?: { status: string; deferred?: boolean; failure_reason?: string | null; run_id?: string | null } | null;
+  verify?: { status: string; failure_reason?: string | null; run_id?: string | null } | null;
+}
+
+export interface ScheduleBatch {
+  schedule_id: string;
+  schedule_name: string;
+  date: string;
+  device: string;
+  brokers: Record<string, ScheduleBatchBrokerRecord>;
+  stages: Record<string, { status: string; elapsed_s?: number; summary?: Record<string, number> }>;
+  report?: { html?: string; json?: string; png?: string | null } | null;
+}
+
+export interface SchedulesPayload {
+  config_path: string;
+  config: SchedulesConfig;
+  daemon: SchedulerDaemonStatus;
+  broker_profiles: BrokerProfileMeta[];
+  states: Record<string, ScheduleRuntimeState>;
+  latest_batches: Record<string, ScheduleBatch | null>;
+}

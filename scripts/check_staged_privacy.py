@@ -56,8 +56,11 @@ def check_path(path: str) -> list[str]:
         "journal.jsonl",
         "result.json",
         "repair_proposal.json",
+        "schedules.yaml",
+        "broker_profiles.yaml",
+        "push_pic.py",
     }:
-        violations.append("generated workflow/runtime artifacts must not be committed")
+        violations.append("generated workflow/runtime artifacts or local configs must not be committed")
     return violations
 
 

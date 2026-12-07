@@ -673,3 +673,263 @@ def test_independent_cli_draft_is_announced_on_studio_sse(tmp_path):
                 await serving
 
     asyncio.run(exercise())
+
+
+def test_replay_logs_interruption_and_completion_markers(monkeypatch):
+    import logging
+
+    records: list[tuple[str, str]] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append((record.levelname, record.getMessage()))
+
+    handler = _Capture()
+    mobilerun_logger = logging.getLogger("mobilerun")
+    mobilerun_logger.addHandler(handler)
+    try:
+        driver = SimpleNamespace(
+            get_ui_tree=AsyncMock(return_value={"phone_state": {"package": PKG}, "nodes": []}),
+            tap=AsyncMock(return_value=True),
+        )
+        monkeypatch.setattr(MacroPlayer, "_initialize_driver", AsyncMock(return_value=driver))
+
+        # 1. Success logs explicit completion marker
+        player_ok = MacroPlayer(delay_between_actions=0, state_timeout=0)
+        res_ok = asyncio.run(
+            player_ok.replay_macro_result(
+                {
+                    "macro_schema_version": MACRO_SCHEMA_VERSION,
+                    "actions": [{"action_type": "wait", "duration": 0, "pre_state": {}}],
+                }
+            )
+        )
+        assert res_ok.status == "MACRO_SUCCESS"
+        assert any("Macro replay finished [MACRO_SUCCESS]" in msg for _, msg in records)
+
+        # 2. Failure logs explicit interruption marker
+        records.clear()
+        player_fail = MacroPlayer(delay_between_actions=0, state_timeout=0, on_mismatch="stop")
+        res_fail = asyncio.run(
+            player_fail.replay_macro_result(
+                {
+                    "macro_schema_version": MACRO_SCHEMA_VERSION,
+                    "actions": [
+                        {
+                            "action_type": "tap_selector",
+                            "selector": {"text": "不存在的按钮"},
+                            "pre_state": {},
+                        }
+                    ],
+                }
+            )
+        )
+        assert res_fail.status == "FAILED"
+        assert any(
+            lvl == "ERROR" and "Macro replay interrupted [FAILED]" in msg
+            for lvl, msg in records
+        )
+    finally:
+        mobilerun_logger.removeHandler(handler)
+
+
+def test_studio_trial_captures_logs_and_marks_interruption_on_failure_and_crash(
+    tmp_path, monkeypatch
+):
+    import time
+
+    app = create_studio_app(tmp_path / "workflows", startup_token="")
+    app.state.control_plane.list_devices = AsyncMock(
+        return_value=[{"serial": "dev-1", "state": "device"}],
+    )
+    driver = SimpleNamespace(
+        get_ui_tree=AsyncMock(return_value={"phone_state": {"package": PKG}, "nodes": []}),
+        screenshot=AsyncMock(return_value=b""),
+        tap=AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(MacroPlayer, "_initialize_driver", AsyncMock(return_value=driver))
+
+    with TestClient(app) as client:
+        wf = client.post(
+            "/api/workflows",
+            json={
+                "id": "fail-log-demo",
+                "steps": [
+                    {
+                        "action_type": "tap_selector",
+                        "selector": {"text": "找不到该控件"},
+                        "pre_state": {},
+                    }
+                ],
+            },
+        ).json()
+
+        # Case 1: Replay fails cleanly -> logs must clearly report interruption
+        started = client.post(
+            "/api/workflows/fail-log-demo/versions/1/trial",
+            json={"device": "dev-1", "confirm": True, "revision": wf["revision"]},
+        )
+        assert started.status_code == 202
+        trial_id = started.json()["trial_id"]
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            poll = client.get(f"/api/trials/{trial_id}").json()
+            if poll["status"] != "RUNNING":
+                break
+            time.sleep(0.05)
+
+        logs_resp = client.get(f"/api/trials/{trial_id}/logs").json()
+        assert logs_resp["trial"]["status"] == "FAILED"
+        assert logs_resp["trial"]["interrupted"] is True
+        messages = [entry["message"] for entry in logs_resp["logs"]]
+        assert any("真机试跑启动" in m for m in messages)
+        assert any("Step 1/1" in m for m in messages)
+        assert any("Macro replay interrupted [FAILED]" in m for m in messages)
+        assert any("真机试跑中断" in m for m in messages)
+        assert any(entry["level"] == "ERROR" for entry in logs_resp["logs"])
+
+        # Incremental ?after= returns only newer logs
+        last_seq = logs_resp["next_seq"]
+        inc = client.get(f"/api/trials/{trial_id}/logs", params={"after": last_seq}).json()
+        assert inc["logs"] == []
+        assert inc["next_seq"] == last_seq
+
+        # Case 2: Unexpected runtime crash mid-run -> persisted as FAILED (not stuck RUNNING) + logged
+        monkeypatch.setattr(
+            MacroPlayer,
+            "replay_macro_result",
+            AsyncMock(side_effect=RuntimeError("adb transport disconnected")),
+        )
+        started2 = client.post(
+            "/api/workflows/fail-log-demo/versions/1/trial",
+            json={"device": "dev-1", "confirm": True, "revision": wf["revision"]},
+        )
+        assert started2.status_code == 202
+        trial_id2 = started2.json()["trial_id"]
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            poll2 = client.get(f"/api/trials/{trial_id2}").json()
+            if poll2["status"] != "RUNNING":
+                break
+            time.sleep(0.05)
+
+        logs_resp2 = client.get(f"/api/trials/{trial_id2}/logs").json()
+        assert logs_resp2["trial"]["status"] == "FAILED"
+        assert logs_resp2["trial"]["interrupted"] is True
+        assert "adb transport disconnected" in (logs_resp2["trial"]["failure_reason"] or "")
+        assert any(
+            entry["level"] == "ERROR" and "真机试跑异常中断" in entry["message"]
+            for entry in logs_resp2["logs"]
+        )
+
+        # Disk run manifest/result must be finalized as FAILED, never stuck as RUNNING
+        runs = client.get("/api/workflows/fail-log-demo/runs").json()["runs"]
+        assert runs[0]["status"] == "FAILED"
+        assert runs[0]["finished_at"] is not None
+
+        # Trial list returns newest first
+        listed = client.get("/api/trials", params={"workflow_id": "fail-log-demo"}).json()["trials"]
+        assert [item["trial_id"] for item in listed[:2]] == [trial_id2, trial_id]
+
+
+def test_studio_trial_sse_streams_live_logs_and_cancel_marks_interrupted(tmp_path, monkeypatch):
+    import logging
+    import socket
+
+    import httpx
+    import uvicorn
+
+    async def exercise():
+        app = create_studio_app(tmp_path / "workflows", startup_token="")
+        app.state.control_plane.list_devices = AsyncMock(
+            return_value=[{"serial": "dev-sse", "state": "device"}],
+        )
+        wf = app.state.control_plane.create_workflow(
+            "sse-log-demo",
+            steps=[{"action_type": "wait", "duration": 1, "pre_state": {}}],
+        )
+
+        started_evt = asyncio.Event()
+
+        async def slow_replay(self, macro):
+            logging.getLogger("mobilerun.macro.replay").info("▶️ Step 1/1 · live progress ping")
+            started_evt.set()
+            await asyncio.sleep(30)
+            raise AssertionError("should have been cancelled")
+
+        monkeypatch.setattr(MacroPlayer, "replay_macro_result", slow_replay)
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
+            serving = asyncio.create_task(server.serve(sockets=[listener]))
+            try:
+                async with asyncio.timeout(5):
+                    while not server.started:
+                        await asyncio.sleep(0.025)
+                base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+                async with httpx.AsyncClient(base_url=base_url) as client:
+                    async with client.stream("GET", "/api/events") as stream:
+                        lines = stream.aiter_lines()
+                        assert await anext(lines) == "event: ready"
+
+                        resp = await client.post(
+                            "/api/workflows/sse-log-demo/versions/1/trial",
+                            json={"device": "dev-sse", "confirm": True, "revision": wf["revision"]},
+                        )
+                        assert resp.status_code == 202
+                        trial_id = resp.json()["trial_id"]
+
+                        await asyncio.wait_for(started_evt.wait(), timeout=3)
+
+                        # Read SSE until we observe the live trial_log event
+                        seen_live_log = False
+                        current_event = ""
+                        async with asyncio.timeout(4):
+                            async for line in lines:
+                                if line.startswith("event: "):
+                                    current_event = line[7:].strip()
+                                elif line.startswith("data: ") and current_event == "trial_log":
+                                    payload = json.loads(line[6:])
+                                    if "live progress ping" in payload.get("message", ""):
+                                        seen_live_log = True
+                                        break
+                        assert seen_live_log
+
+                        # Unconfirmed cancel must be rejected by human gate
+                        denied = await client.post(f"/api/trials/{trial_id}/cancel", json={})
+                        assert denied.status_code == 403
+
+                        # Confirmed cancel interrupts the trial and emits trial_finished
+                        cancelled = await client.post(
+                            f"/api/trials/{trial_id}/cancel", json={"confirm": True}
+                        )
+                        assert cancelled.status_code == 200
+                        assert cancelled.json()["cancelling"] is True
+
+                        finished_payload = None
+                        async with asyncio.timeout(4):
+                            async for line in lines:
+                                if line.startswith("event: "):
+                                    current_event = line[7:].strip()
+                                elif line.startswith("data: ") and current_event == "trial_finished":
+                                    finished_payload = json.loads(line[6:])
+                                    if finished_payload.get("trial_id") == trial_id:
+                                        break
+                        assert finished_payload is not None
+                        assert finished_payload["status"] == "INTERRUPTED"
+                        assert finished_payload["interrupted"] is True
+
+                        logs_after = (await client.get(f"/api/trials/{trial_id}/logs")).json()
+                        assert any("真机试跑中断" in e["message"] for e in logs_after["logs"])
+
+                        # Run record on disk must be marked CANCELLED (not stuck RUNNING)
+                        runs = (await client.get("/api/workflows/sse-log-demo/runs")).json()["runs"]
+                        assert runs[0]["status"] == "CANCELLED"
+            finally:
+                server.should_exit = True
+                await serving
+
+    asyncio.run(exercise())

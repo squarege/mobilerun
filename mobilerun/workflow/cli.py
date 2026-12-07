@@ -17,6 +17,16 @@ from mobilerun.workflow.audit_report import collect_audit_rows, generate_audit_r
 from mobilerun.workflow.control_plane import ControlPlaneError, WorkflowControlPlane
 from mobilerun.workflow.registry import WorkflowRegistry
 from mobilerun.workflow.run_paths import BROKER_WORKFLOW_ID, INSPECTION_TZ
+from mobilerun.workflow.scheduler import (
+    DEFAULT_SCHEDULES_PATH,
+    ScheduleRunner,
+    ScheduleStore,
+    get_timezone,
+    load_schedules_config,
+    next_scheduled_day,
+    run_scheduler_daemon,
+    split_broker_workflow,
+)
 
 
 @click.group()
@@ -544,3 +554,191 @@ def rollback_workflow(ctx, workflow_id, target_version, reason):
     except (ControlPlaneError, FileNotFoundError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(wf, ensure_ascii=False, indent=2))
+
+
+@workflow_cli.command("scheduler")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=DEFAULT_SCHEDULES_PATH,
+    show_default=True,
+    help="Local schedule config YAML (hot-reloaded on edits).",
+)
+@click.pass_context
+def run_scheduler_cmd(ctx: click.Context, config_path: Path) -> None:
+    """Run the standalone single-instance headless scheduler daemon (independent of Studio)."""
+    try:
+        asyncio.run(run_scheduler_daemon(ctx.obj["registry"].root, config_path=config_path))
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@workflow_cli.group("schedule")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=DEFAULT_SCHEDULES_PATH,
+    show_default=True,
+    help="Local schedule config YAML.",
+)
+@click.pass_context
+def schedule_cli(ctx: click.Context, config_path: Path) -> None:
+    """Manage and execute scheduled workflows and 3-stage morning broker inspections."""
+    ctx.obj["schedule_config"] = config_path
+
+
+@schedule_cli.command("list")
+@click.pass_context
+def schedule_list(ctx: click.Context) -> None:
+    """List configured schedules, next scheduled date, and daemon status."""
+    config_path = ctx.obj["schedule_config"]
+    cfg = load_schedules_config(config_path)
+    store = ScheduleStore(ctx.obj["registry"].root)
+    tz = get_timezone(cfg.get("timezone") or "Asia/Shanghai")
+    today = datetime.now(tz).date()
+    items = []
+    for sched in cfg.get("schedules") or []:
+        st = store.get_schedule_state(sched["id"])
+        items.append(
+            {
+                "id": sched["id"],
+                "name": sched["name"],
+                "kind": sched["kind"],
+                "enabled": sched["enabled"],
+                "device": sched["device"],
+                "calendar": sched["calendar"],
+                "next_day": next_scheduled_day(sched, today),
+                "paused_for_review": st.get("paused_for_review", False),
+                "pause_reason": st.get("pause_reason"),
+                "last_run": st.get("last_run"),
+            }
+        )
+    click.echo(
+        json.dumps(
+            {
+                "config_path": str(config_path),
+                "timezone": cfg["timezone"],
+                "notifier_enabled": cfg["notifier"]["enabled"],
+                "daemon": store.daemon_status(),
+                "schedules": items,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+@schedule_cli.command("status")
+@click.argument("schedule_id", required=False, default=None)
+@click.option("--date", "day_iso", default=None, help="Batch date (YYYY-MM-DD, default today).")
+@click.pass_context
+def schedule_status(ctx: click.Context, schedule_id: Optional[str], day_iso: Optional[str]) -> None:
+    """Show daemon status, circuit breaker, and daily batch progress."""
+    cfg = load_schedules_config(ctx.obj["schedule_config"])
+    store = ScheduleStore(ctx.obj["registry"].root)
+    tz = get_timezone(cfg.get("timezone") or "Asia/Shanghai")
+    target_day = day_iso or datetime.now(tz).date().isoformat()
+    ids = [schedule_id] if schedule_id else [s["id"] for s in (cfg.get("schedules") or [])]
+    payload = {
+        "date": target_day,
+        "daemon": store.daemon_status(),
+        "schedules": {
+            sid: {
+                "state": store.get_schedule_state(sid),
+                "batch": store.read_batch(sid, target_day),
+            }
+            for sid in ids
+        },
+    }
+    click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+@schedule_cli.command("run")
+@click.argument("schedule_id")
+@click.option(
+    "--stage",
+    type=click.Choice(["prewarm", "place", "cancel", "verify", "all"]),
+    default="all",
+    show_default=True,
+    help="Stage to run for staged_broker_inspection schedules.",
+)
+@click.option(
+    "--brokers",
+    default=None,
+    help="Optional comma-separated broker profile IDs to override the schedule's broker list.",
+)
+@click.option("--dry-run", is_flag=True, help="Validate readiness without touching the device.")
+@click.option("--force", is_flag=True, help="Bypass calendar, disabled, idempotency, and pause gates.")
+@click.option(
+    "--no-cutoff",
+    is_flag=True,
+    help="Disable wall-clock cutoff guard (for manual off-hours testing).",
+)
+@click.option("--allow-draft", is_flag=True, help="Allow draft workflows (requires --force when safety locked).")
+@click.pass_context
+def schedule_run(
+    ctx: click.Context,
+    schedule_id: str,
+    stage: str,
+    brokers: Optional[str],
+    dry_run: bool,
+    force: bool,
+    no_cutoff: bool,
+    allow_draft: bool,
+) -> None:
+    """Execute a schedule or a single stage immediately."""
+    runner = ScheduleRunner(ctx.obj["registry"].root, config_path=ctx.obj["schedule_config"])
+    brokers_override = (
+        [b.strip() for b in brokers.split(",") if b.strip()] if brokers else None
+    )
+    try:
+        result = asyncio.run(
+            runner.run_schedule(
+                schedule_id,
+                stage=stage,
+                force=force,
+                dry_run=dry_run,
+                enforce_cutoff=not no_cutoff,
+                allow_draft=allow_draft,
+                brokers_override=brokers_override,
+            )
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    if result.get("status") in {"FAILED", "PREFLIGHT_FAILED", "WINDOW_MISSED", "PAUSED_FOR_REVIEW", "UNKNOWN_OUTCOME"}:
+        raise click.exceptions.Exit(1)
+
+
+@schedule_cli.command("resume")
+@click.argument("schedule_id")
+@click.option("--note", default="", help="Operator review note.")
+@click.pass_context
+def schedule_resume(ctx: click.Context, schedule_id: str, note: str) -> None:
+    """Clear a paused_for_review circuit breaker after manual account verification."""
+    store = ScheduleStore(ctx.obj["registry"].root)
+    state = store.resume_schedule(schedule_id, note=note)
+    click.echo(json.dumps({"schedule_id": schedule_id, "state": state}, ensure_ascii=False, indent=2))
+
+
+@schedule_cli.command("split-broker")
+@click.option("--source", "source_id", default=BROKER_WORKFLOW_ID, show_default=True)
+@click.option("--version", type=int, default=None, help="Source workflow version (default active).")
+@click.option("--activate", is_flag=True, help="Activate the 3 derived workflows after validation.")
+@click.pass_context
+def schedule_split_broker(
+    ctx: click.Context, source_id: str, version: Optional[int], activate: bool
+) -> None:
+    """Derive 3 morning staged workflows (place / cancel / verify) from broker-daily-inspection."""
+    try:
+        result = split_broker_workflow(
+            ctx.obj["registry"],
+            source_workflow_id=source_id,
+            source_version=version,
+            activate=activate,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result, ensure_ascii=False, indent=2))

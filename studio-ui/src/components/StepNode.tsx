@@ -15,83 +15,87 @@ export interface StepNodeData extends Record<string, unknown> {
 
 export type StepFlowNode = Node<StepNodeData, "stepNode">;
 
-const ICONS: Record<string, string> = {
-  subflow: "⊞",
-  act: "▶",
-  assert: "✓",
-  risk: "!",
-  branch: "◇",
+export const KIND_LABELS: Record<string, string> = {
+  subflow: "子流程",
+  act: "操作",
+  assert: "检查",
+  risk: "高风险",
+  branch: "分支",
 };
 
-export const StepNode: React.FC<NodeProps<StepFlowNode>> = ({ data }) => {
-  const { step, selected, previewHit, isJoin, diffState, mode, runEvidence, onSelect } = data;
+type Badge = { tone: "ok" | "warn" | "danger" | "info" | "muted" | "preview"; text: string };
 
-  let badge: { cls: string; text: string } | null = null;
-  let runCls = "";
-  if (mode === "run" && runEvidence) {
-    if (runEvidence.recovered && runEvidence.status === "VERIFIED") {
-      badge = { cls: "rec", text: "🛡 恢复后复核" };
-      runCls = "run-verified";
-    } else if (runEvidence.status === "SKIPPED") {
-      badge = { cls: "skipped", text: "未走此路径" };
-      runCls = "run-skipped";
-    } else if (runEvidence.branch_taken) {
-      badge = { cls: "rec", text: runEvidence.branch_taken === "then" ? "条件满足" : "走否则路径" };
-      runCls = "run-verified";
-    } else if (runEvidence.status === "VERIFIED") {
-      badge = { cls: "pass", text: "✓ PASS" };
-      runCls = "run-verified";
-    } else if (runEvidence.status === "UNKNOWN_OUTCOME" || runEvidence.status === "BLOCKED") {
-      badge = { cls: "risk", text: `⛔ ${runEvidence.failure_code || runEvidence.status}` };
-      runCls = "run-blocked";
-    } else if (runEvidence.status === "FAILED") {
-      badge = { cls: "fail", text: `⚠ ${runEvidence.failure_code || "FAILED"}` };
-      runCls = "run-failed";
-    }
-  } else if (previewHit) {
-    badge = { cls: "preview", text: "✦ Agent 拟调整" };
-  } else if (diffState === "added") {
-    badge = { cls: "pass", text: "+ 新增" };
-  } else if (diffState === "modified") {
-    badge = { cls: "mod", text: "草稿已改" };
+function badgeFor(data: StepNodeData): { badge: Badge | null; runCls: string } {
+  const { mode, runEvidence: ev, previewHit, diffState } = data;
+  if (mode === "run" && ev) {
+    if (ev.recovered && ev.status === "VERIFIED") return { badge: { tone: "info", text: "恢复后通过" }, runCls: "run-ok" };
+    if (ev.status === "SKIPPED") return { badge: { tone: "muted", text: "未经过" }, runCls: "run-skipped" };
+    if (ev.branch_taken)
+      return {
+        badge: { tone: "info", text: ev.branch_taken === "then" ? "走「满足」" : "走「否则」" },
+        runCls: "run-ok",
+      };
+    if (ev.status === "VERIFIED") return { badge: { tone: "ok", text: "通过" }, runCls: "run-ok" };
+    if (ev.status === "UNKNOWN_OUTCOME" || ev.status === "BLOCKED")
+      return { badge: { tone: "danger", text: ev.failure_code || ev.status }, runCls: "run-blocked" };
+    if (ev.status === "FAILED") return { badge: { tone: "warn", text: ev.failure_code || "失败" }, runCls: "run-failed" };
+    return { badge: null, runCls: "" };
   }
+  if (previewHit) return { badge: { tone: "preview", text: "Agent 拟修改" }, runCls: "" };
+  if (diffState === "added") return { badge: { tone: "ok", text: "新增" }, runCls: "" };
+  if (diffState === "modified") return { badge: { tone: "warn", text: "已修改" }, runCls: "" };
+  return { badge: null, runCls: "" };
+}
 
-  const footLeft =
-    step.node_kind === "assert"
-      ? `允许 ${step.expected_values.length} 项${
-          step.max_refreshes != null ? ` · 刷新≤${step.max_refreshes}` : ""
-        }`
+export const StepNode: React.FC<NodeProps<StepFlowNode>> = ({ data }) => {
+  const { step, selected, previewHit, isJoin, diffState, mode, onSelect } = data;
+  const { badge, runCls } = badgeFor(data);
+
+  const meta =
+    step.node_kind === "assert" && step.expected_values.length > 0
+      ? `允许 ${step.expected_values.length} 项${step.max_refreshes != null ? ` · 刷新 ≤${step.max_refreshes}` : ""}`
       : step.node_kind === "risk"
-        ? "高风险 · 禁自动重试"
+        ? "不可逆 · 禁止自动重试"
         : step.timeout_s != null
           ? `超时 ${step.timeout_s}s`
-          : step.node_kind === "branch" ? "条件分支" : step.action_type;
+          : step.action_type;
 
-  const pageShort = step.page.includes("/")
-    ? step.page.split("/").slice(-1)[0]
-    : step.page.split(".").slice(-1)[0] || "";
+  const cls = [
+    "step",
+    `kind-${step.node_kind}`,
+    selected && "is-selected",
+    previewHit && "is-preview",
+    diffState === "modified" && mode === "edit" && "is-modified",
+    diffState === "added" && mode === "edit" && "is-added",
+    runCls,
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <div
-      className={`step-node kind-${step.node_kind} ${selected ? "selected" : ""} ${
-        previewHit ? "preview-hit" : ""
-      } ${diffState === "modified" && mode === "edit" ? "diff-modified" : ""} ${runCls}`}
+      className={cls}
+      role="button"
+      tabIndex={-1}
+      aria-pressed={selected}
+      aria-label={`第 ${step.index + 1} 步 ${step.title}`}
       onClick={() => onSelect(step.index)}
     >
       <Handle type="target" position={Position.Top} />
-      {badge && <span className={`step-badge ${badge.cls}`}>{badge.text}</span>}
-      <div className="step-head">
-        <span className="step-icon">{ICONS[step.node_kind] || "•"}</span>
-        {isJoin && <span className="step-join">汇合</span>}
-        <span className="step-id">
-          #{step.index + 1} · {step.step_id}
+      <div className="step-row1">
+        <span className="step-idx">{String(step.index + 1).padStart(2, "0")}</span>
+        <span className="step-title" title={step.title}>
+          {step.title}
         </span>
+        {badge && <span className={`badge ${badge.tone}`}>{badge.text}</span>}
       </div>
-      <div className="step-title" title={step.title}>{step.title}</div>
-      <div className="step-summary">{step.summary}</div>
-      <div className="step-foot">
-        <span>{footLeft}</span>
-        <span style={{ fontFamily: "var(--mono)" }}>{pageShort}</span>
+      <div className="step-summary" title={step.summary}>
+        {step.summary}
+      </div>
+      <div className="step-meta">
+        <span className="step-kind">{KIND_LABELS[step.node_kind] ?? step.node_kind}</span>
+        {isJoin && <span className="step-join">汇合点</span>}
+        <span className="step-meta-text">{meta}</span>
       </div>
       <Handle type="source" position={Position.Bottom} />
     </div>
@@ -115,7 +119,7 @@ export const AppendNode: React.FC<NodeProps<AppendFlowNode>> = ({ data }) => (
         data.onAppend(bounds.left + bounds.width / 2, bounds.bottom);
       }}
     >
-      + 追加检查/步骤
+      + 添加步骤
     </button>
   </div>
 );

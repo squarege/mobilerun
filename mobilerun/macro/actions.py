@@ -15,18 +15,36 @@ _KEYCODE_TO_BUTTON = {4: "back", 3: "home", 66: "enter"}
 async def start_app(player, driver, action, current_state):
     package = action.get("package")
     activity = action.get("activity", None)
+    cold_start = action.get("cold_start", True)
+    if not cold_start and package:
+        phone_state = (current_state or {}).get("phone_state") or {}
+        current_pkg = phone_state.get("package") or phone_state.get("packageName")
+        if not current_pkg and hasattr(player, "get_current_state_snapshot"):
+            try:
+                state = await player.get_current_state_snapshot()
+                phone_state = (state or {}).get("phone_state") or {}
+                current_pkg = phone_state.get("package") or phone_state.get("packageName")
+            except Exception:
+                current_pkg = None
+        if current_pkg == package:
+            logger.info("✅ App already in foreground (warm start): %s", package)
+            return True
+    logger.info("🚀 Starting app%s: %s", "" if cold_start else " (warm)", package or "(unspecified)")
     if package and getattr(driver, "device", None) is not None:
         # ``monkey`` reliably starts apps whose launcher activity
-        # has an intermediate splash screen; it also avoids
+        # has an intermediate splash screen; cold starts also avoid
         # resuming a stale transaction page between workflow runs.
-        await driver.device.shell(f"am force-stop {package}")
+        if cold_start:
+            await driver.device.shell(f"am force-stop {package}")
         result = await driver.device.shell(f"monkey -p {package} 1")
     else:
         result = await driver.start_app(package, activity)
-    if isinstance(result, str) and result.lower().startswith("failed"):
+    if (isinstance(result, str) and result.lower().startswith("failed")) or result is False:
+        logger.error("❌ Failed to start app %s: %s", package or "(unspecified)", result)
         return False
-    await asyncio.sleep(5.0)
-    return result is not False
+    default_settle = 5.0 if cold_start else 2.0
+    await asyncio.sleep(float(action.get("settle_seconds", default_settle)))
+    return True
 
 
 async def stop_app(player, driver, action, current_state):
@@ -34,10 +52,12 @@ async def stop_app(player, driver, action, current_state):
     if not package:
         logger.error("❌ stop_app requires a package")
         return False
+    logger.info("⏹️ Stopping app: %s", package)
     result = await driver.stop_app(package)
-    if isinstance(result, str) and result.lower().startswith("failed"):
+    if (isinstance(result, str) and result.lower().startswith("failed")) or result is False:
+        logger.error("❌ Failed to stop app %s: %s", package, result)
         return False
-    return result is not False
+    return True
 
 
 async def tap(player, driver, action, current_state):
@@ -87,6 +107,7 @@ async def tap_selector(player, driver, action, current_state):
         return False
     bounds = matches[0].get("bounds") or {}
     if "center_x" not in bounds or "center_y" not in bounds:
+        logger.error("❌ Selector matched node without valid bounds: %s", selector)
         return False
     logger.info(
         "🫰 Tapping selector %s at (%s, %s)",

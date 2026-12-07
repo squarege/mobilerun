@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import tempfile
 import time
@@ -33,6 +34,7 @@ from mobilerun.workflow.run_paths import (
 )
 
 _SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+logger = logging.getLogger(__name__)
 
 
 class RevisionConflict(ValueError):
@@ -378,6 +380,7 @@ class WorkflowRegistry:
         run_id: Optional[str] = None,
         expected_revision: str | None = None,
         studio_trial: bool = False,
+        trigger: Optional[Dict[str, Any]] = None,
     ) -> RunResult:
         if run_id is not None and not _SAFE_ID.fullmatch(run_id):
             raise ValueError("Invalid run ID.")
@@ -386,28 +389,35 @@ class WorkflowRegistry:
             macro = self._read_json(Path(metadata["macro_path"]))
         revision = self.definition_revision(metadata, macro)
         if expected_revision is not None and revision != expected_revision:
-            return RunResult(status="BLOCKED", failure_reason="工作流已变化，请重新检查后试跑")
+            reason = "工作流已变化，请重新检查后试跑"
+            logger.error("🛑 Workflow %s run blocked [BLOCKED]: %s", workflow_id, reason)
+            return RunResult(status="BLOCKED", failure_reason=reason)
         if metadata.get("status") != "active":
             if allow_draft and version is not None:
                 pass
             else:
+                reason = (
+                    "workflow version is not active; use an explicit version "
+                    "with allow_draft for a validation run"
+                )
+                logger.error("🛑 Workflow %s run blocked [BLOCKED]: %s", workflow_id, reason)
                 return RunResult(
                     status="BLOCKED",
-                    failure_reason=(
-                        "workflow version is not active; use an explicit version "
-                        "with allow_draft for a validation run"
-                    ),
+                    failure_reason=reason,
                 )
         report = self.validate_definition(workflow_id, metadata, macro)
         if not report.valid:
+            reason = "workflow validation failed: " + "; ".join(report.errors)
+            logger.error("🛑 Workflow %s run failed [FAILED]: %s", workflow_id, reason)
             return RunResult(
                 status="FAILED",
                 total_steps=report.action_count,
-                failure_reason="workflow validation failed: " + "; ".join(report.errors),
+                failure_reason=reason,
             )
         try:
             params = self._resolve_params(metadata.get("parameters") or {}, params or {})
         except ValueError as exc:
+            logger.error("🛑 Workflow %s run failed [FAILED]: %s", workflow_id, exc)
             return RunResult(status="FAILED", failure_reason=str(exc))
         macro["actions"] = self.render_actions(macro.get("actions", []), params)
         capability_names = workflow_capability_names(workflow_id, metadata)
@@ -416,13 +426,17 @@ class WorkflowRegistry:
             "broker_inspection" in capability_names
             or any(is_high_risk_action(action, action_set.actions) for action in macro["actions"])
         ):
-            return RunResult(status="BLOCKED", failure_reason="Studio 不执行券商或高风险工作流")
+            reason = "Studio 不执行券商或高风险工作流"
+            logger.error("🛑 Workflow %s run blocked [BLOCKED]: %s", workflow_id, reason)
+            return RunResult(status="BLOCKED", failure_reason=reason)
         first_action_type = (macro.get("actions") or [{}])[0].get("action_type")
         last_action_type = (macro.get("actions") or [{}])[-1].get("action_type")
 
         with self._device_lease(device_serial) as acquired:
             if not acquired:
-                return RunResult(status="BLOCKED", failure_reason="设备正在执行另一个工作流")
+                reason = "设备正在执行另一个工作流"
+                logger.error("🛑 Workflow %s run blocked [BLOCKED]: %s", workflow_id, reason)
+                return RunResult(status="BLOCKED", failure_reason=reason)
             workflow_dir = self._workflow_dir(workflow_id)
             runs_dir = workflow_dir / "runs"
             started_at = time.time()
@@ -459,6 +473,7 @@ class WorkflowRegistry:
                 "started_at": started_at,
                 "run_dir": str(run_dir),
                 "artifacts_dir": str(run_dir / "artifacts"),
+                **({"trigger": dict(trigger)} if trigger else {}),
                 **log_details,
             }
             # Claim a reserved directory once, before any device action.
@@ -496,44 +511,111 @@ class WorkflowRegistry:
                     "parameters": manifest["parameters"],
                 },
             )
-            if metadata.get("entry_check") and first_action_type != "start_app":
-                entry_ok, entry_reason = await self._check_completion(player, metadata["entry_check"])
-                if not entry_ok:
-                    result = RunResult(
-                        status="BLOCKED",
-                        total_steps=len(macro.get("actions", [])),
-                        failure_reason=entry_reason,
-                    )
+            def _persist_terminal(run_result: RunResult) -> None:
+                run_result.details.update(
+                    {
+                        "run_id": run_id,
+                        "run_dir": str(run_dir),
+                        "manifest_path": str(run_dir / "manifest.json"),
+                        "report_path": str(run_dir / "report.html"),
+                        **log_details,
+                    }
+                )
+                self._write_json(run_dir / "result.json", run_result.as_dict())
+                manifest.update(
+                    {
+                        "finished_at": time.time(),
+                        "status": run_result.status,
+                        "result_path": str(run_dir / "result.json"),
+                        "journal_path": str(run_dir / "journal.jsonl"),
+                    }
+                )
+                self._write_json(run_dir / "manifest.json", manifest)
+
+            try:
+                if metadata.get("entry_check") and first_action_type != "start_app":
+                    logger.info("🔍 Checking entry condition for %s v%s...", workflow_id, metadata["version"])
+                    entry_ok, entry_reason = await self._check_completion(player, metadata["entry_check"])
+                    if not entry_ok:
+                        result = RunResult(
+                            status="BLOCKED",
+                            total_steps=len(macro.get("actions", [])),
+                            failure_reason=entry_reason,
+                            journal_path=str(run_dir / "journal.jsonl"),
+                        )
+                        await player.capture_interruption(result.status, result.failure_reason)
+                        _persist_terminal(result)
+                        logger.error(
+                            "🛑 Workflow %s v%s interrupted at entry_check [%s] (run_id=%s): %s",
+                            workflow_id,
+                            metadata["version"],
+                            result.status,
+                            run_id,
+                            entry_reason,
+                        )
+                        return result
+                result = await player.replay_macro_result(macro)
+                if result.success and metadata.get("completion_check") and last_action_type != "stop_app":
+                    logger.info("🔍 Checking completion condition for %s v%s...", workflow_id, metadata["version"])
+                    ok, reason = await self._check_completion(player, metadata["completion_check"])
+                    if not ok:
+                        result.status = "FAILED"
+                        result.failure_reason = reason
+                        result.details["completion_check"] = "failed"
+                        logger.error(
+                            "🛑 Workflow %s v%s completion check failed [FAILED]: %s",
+                            workflow_id,
+                            metadata["version"],
+                            reason,
+                        )
+                if not result.success:
                     await player.capture_interruption(result.status, result.failure_reason)
-                    self._write_json(run_dir / "result.json", result.as_dict())
-                    manifest.update(
-                        {
-                            "finished_at": time.time(),
-                            "status": result.status,
-                            "result_path": str(run_dir / "result.json"),
-                            "journal_path": str(run_dir / "journal.jsonl"),
-                        }
-                    )
-                    self._write_json(run_dir / "manifest.json", manifest)
-                    result.details.update(
-                        {
-                            "run_id": run_id,
-                            "run_dir": str(run_dir),
-                            "manifest_path": str(run_dir / "manifest.json"),
-                            "report_path": str(run_dir / "report.html"),
-                            **log_details,
-                        }
-                    )
-                    return result
-            result = await player.replay_macro_result(macro)
-            if result.success and metadata.get("completion_check") and last_action_type != "stop_app":
-                ok, reason = await self._check_completion(player, metadata["completion_check"])
-                if not ok:
-                    result.status = "FAILED"
-                    result.failure_reason = reason
-                    result.details["completion_check"] = "failed"
-            if not result.success:
-                await player.capture_interruption(result.status, result.failure_reason)
+            except asyncio.CancelledError:
+                cancelled_result = RunResult(
+                    status="CANCELLED",
+                    total_steps=len(macro.get("actions", [])),
+                    failure_reason="运行被取消或中断",
+                    journal_path=str(run_dir / "journal.jsonl"),
+                )
+                player.journal.append(
+                    "interruption",
+                    status="CANCELLED",
+                    reason=cancelled_result.failure_reason,
+                )
+                _persist_terminal(cancelled_result)
+                logger.error(
+                    "🛑 Workflow %s v%s run interrupted [CANCELLED] (run_id=%s): %s",
+                    workflow_id,
+                    metadata["version"],
+                    run_id,
+                    cancelled_result.failure_reason,
+                )
+                raise
+            except Exception as exc:
+                error_reason = f"{type(exc).__name__}: {exc}"
+                captured = None
+                try:
+                    captured = await player.capture_interruption("FAILED", error_reason)
+                except Exception:
+                    captured = None
+                if captured is None:
+                    player.journal.append("interruption", status="FAILED", reason=error_reason)
+                aborted_result = RunResult(
+                    status="FAILED",
+                    total_steps=len(macro.get("actions", [])),
+                    failure_reason=error_reason,
+                    journal_path=str(run_dir / "journal.jsonl"),
+                    details={"error_type": type(exc).__name__},
+                )
+                _persist_terminal(aborted_result)
+                logger.error(
+                    "🛑 Workflow %s v%s run interrupted [FAILED] (run_id=%s): %s",
+                    workflow_id,
+                    metadata["version"],
+                    run_id,
+                    error_reason,
+                )
+                raise
             if player.last_divergence is not None:
                 journal_events = self._read_journal(Path(run_dir / "journal.jsonl"))
                 recovery_actions = [
@@ -572,31 +654,23 @@ class WorkflowRegistry:
                         "auto_publish": False,
                     },
                 )
-            self._write_json(run_dir / "result.json", result.as_dict())
-            manifest.update(
-                {
-                    "finished_at": time.time(),
-                    "status": result.status,
-                    "result_path": str(run_dir / "result.json"),
-                    "journal_path": str(run_dir / "journal.jsonl"),
-                }
-            )
-            self._write_json(run_dir / "manifest.json", manifest)
-            result.details.update(
-                {
-                    "run_id": run_id,
-                    "run_dir": str(run_dir),
-                    "manifest_path": str(run_dir / "manifest.json"),
-                    "report_path": str(run_dir / "report.html"),
-                    **log_details,
-                }
-            )
-            self._write_json(run_dir / "result.json", result.as_dict())
+            _persist_terminal(result)
             try:
                 generate_report(run_dir, run_dir / "report.html")
             except Exception as exc:
                 result.details["report_error"] = str(exc)
                 self._write_json(run_dir / "result.json", result.as_dict())
+            if not result.success:
+                logger.error(
+                    "🛑 Workflow %s v%s stopped/interrupted [%s] (%s/%s steps, run_id=%s): %s",
+                    workflow_id,
+                    metadata["version"],
+                    result.status,
+                    result.steps_completed,
+                    result.total_steps,
+                    run_id,
+                    result.failure_reason or "unknown reason",
+                )
             return result
 
     @staticmethod

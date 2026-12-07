@@ -10,16 +10,21 @@ Designed for Linux cloud sandboxes (behind WebIDE port forwarding) and local dev
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hmac
 import json
 import logging
 import mimetypes
 import secrets
+import sys
+import threading
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, Optional, Set
+from typing import Any, AsyncIterator, Callable, Dict, Optional, Set
 
 import uvicorn
 from filelock import Timeout
@@ -37,12 +42,54 @@ from starlette.responses import (
 from starlette.routing import Route
 
 from mobilerun.workflow.control_plane import ControlPlaneError, WorkflowControlPlane
+from mobilerun.workflow.scheduler import (
+    DEFAULT_PROFILES_PATH,
+    DEFAULT_SCHEDULES_PATH,
+    ScheduleStore,
+    get_timezone,
+    list_safe_broker_profiles,
+    load_schedules_config,
+    next_scheduled_day,
+    save_schedules_config,
+)
 from mobilerun.workflow.studio_agent import StudioPatchAgent
 
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 AUTH_COOKIE = "mobilerun_studio_token"
+_MAX_TRIAL_LOGS = 2000
+_MAX_TRIALS_RETAINED = 50
+_CURRENT_TRIAL_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "mobilerun_studio_trial_id", default=None
+)
+
+
+class _TrialLogHandler(logging.Handler):
+    """Route ``mobilerun.*`` log records to the Studio trial that emitted them."""
+
+    def __init__(
+        self,
+        active_trial_ids: Set[str],
+        on_log: Callable[[str, str, str, str], None],
+    ) -> None:
+        super().__init__(level=logging.INFO)
+        self._active_trial_ids = active_trial_ids
+        self._on_log = on_log
+
+    def emit(self, record: logging.LogRecord) -> None:
+        trial_id = _CURRENT_TRIAL_ID.get()
+        if not trial_id or trial_id not in self._active_trial_ids:
+            return
+        try:
+            message = record.getMessage()
+            if record.exc_info and record.exc_info[1] is not None:
+                exc_summary = f"{type(record.exc_info[1]).__name__}: {record.exc_info[1]}"
+                if exc_summary not in message:
+                    message = f"{message} ({exc_summary})"
+            self._on_log(trial_id, record.levelname, record.name, message)
+        except Exception:
+            pass
 
 
 class _EventHub:
@@ -52,7 +99,7 @@ class _EventHub:
         self._subscribers: Set[asyncio.Queue[Dict[str, Any]]] = set()
 
     def subscribe(self) -> asyncio.Queue[Dict[str, Any]]:
-        queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=64)
+        queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=512)
         self._subscribers.add(queue)
         return queue
 
@@ -62,6 +109,11 @@ class _EventHub:
     def publish(self, event_type: str, payload: Dict[str, Any]) -> None:
         message = {"type": event_type, "ts": time.time(), **payload}
         for queue in list(self._subscribers):
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
             try:
                 queue.put_nowait(message)
             except asyncio.QueueFull:
@@ -137,19 +189,113 @@ def create_studio_app(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     config_path: Optional[str] = None,
+    schedules_path: str | Path = DEFAULT_SCHEDULES_PATH,
     agent: Optional[StudioPatchAgent] = None,
     static_dir: Optional[Path] = None,
 ) -> Starlette:
     """Create the ASGI Starlette application for Mobilerun Workflow Studio."""
     cp = WorkflowControlPlane(root)
+    sched_cfg_path = Path(schedules_path)
+    schedule_store = ScheduleStore(cp.root)
     patch_agent = agent or StudioPatchAgent(
         cp, provider=provider, model=model, config_path=config_path
     )
     hub = _EventHub()
     ui_dir = static_dir or STATIC_DIR
     trials: Dict[str, Dict[str, Any]] = {}
+    trial_logs: Dict[str, deque[Dict[str, Any]]] = {}
+    trial_log_seq: Dict[str, int] = {}
+    active_trial_ids: set[str] = set()
+    trial_tasks_by_id: Dict[str, asyncio.Task] = {}
     running_devices: set[str] = set()
     trial_tasks: set[asyncio.Task] = set()
+    log_lock = threading.Lock()
+    loop_ref: Dict[str, Any] = {"loop": None, "thread_id": None}
+    saved_logger_level: Dict[str, Optional[int]] = {"level": None}
+
+    def _trial_summary(info: Dict[str, Any]) -> Dict[str, Any]:
+        tid = info["trial_id"]
+        with log_lock:
+            log_count = trial_log_seq.get(tid, 0)
+        return {
+            "trial_id": tid,
+            "workflow_id": info["workflow_id"],
+            "version": info["version"],
+            "device": info["device"],
+            "status": info["status"],
+            "interrupted": bool(info.get("interrupted", False)),
+            "started_at": info["started_at"],
+            "finished_at": info.get("finished_at"),
+            "run_id": info.get("run_id"),
+            "failure_reason": info.get("failure_reason"),
+            "steps_completed": info.get("steps_completed"),
+            "total_steps": info.get("total_steps"),
+            "log_count": log_count,
+        }
+
+    def _append_trial_log(trial_id: str, level: str, source: str, message: str) -> None:
+        with log_lock:
+            buf = trial_logs.get(trial_id)
+            if buf is None:
+                return
+            seq = trial_log_seq.get(trial_id, 0) + 1
+            trial_log_seq[trial_id] = seq
+            entry = {
+                "trial_id": trial_id,
+                "seq": seq,
+                "ts": time.time(),
+                "level": level,
+                "logger": source,
+                "message": message,
+            }
+            buf.append(entry)
+        target_loop = loop_ref["loop"]
+        if target_loop is not None and threading.get_ident() != loop_ref["thread_id"]:
+            try:
+                target_loop.call_soon_threadsafe(hub.publish, "trial_log", entry)
+            except RuntimeError:
+                pass
+        else:
+            hub.publish("trial_log", entry)
+
+    trial_log_handler = _TrialLogHandler(active_trial_ids, _append_trial_log)
+
+    def _prune_old_trials() -> None:
+        if len(trials) <= _MAX_TRIALS_RETAINED:
+            return
+        for old_id in list(trials.keys()):
+            if len(trials) <= _MAX_TRIALS_RETAINED:
+                break
+            if old_id in active_trial_ids:
+                continue
+            trials.pop(old_id, None)
+            with log_lock:
+                trial_logs.pop(old_id, None)
+                trial_log_seq.pop(old_id, None)
+
+    def _attach_trial_logging(trial_id: str) -> None:
+        mobilerun_logger = logging.getLogger("mobilerun")
+        with log_lock:
+            was_empty = not active_trial_ids
+            active_trial_ids.add(trial_id)
+            if was_empty:
+                if mobilerun_logger.getEffectiveLevel() > logging.INFO:
+                    saved_logger_level["level"] = mobilerun_logger.level
+                    mobilerun_logger.setLevel(logging.INFO)
+                else:
+                    saved_logger_level["level"] = None
+                mobilerun_logger.addHandler(trial_log_handler)
+
+    def _detach_trial_logging(trial_id: str) -> None:
+        mobilerun_logger = logging.getLogger("mobilerun")
+        with log_lock:
+            active_trial_ids.discard(trial_id)
+            if not active_trial_ids:
+                mobilerun_logger.removeHandler(trial_log_handler)
+                if saved_logger_level["level"] is not None:
+                    mobilerun_logger.setLevel(saved_logger_level["level"])
+                    saved_logger_level["level"] = None
+
     token = "" if startup_token == "" else (startup_token or secrets.token_urlsafe(18))
 
     async def _json_body(request: Request) -> Dict[str, Any]:
@@ -401,18 +547,34 @@ def create_studio_app(
                 raise ControlPlaneError("DEVICE_BUSY", "所选设备正在试跑", status_code=409)
             running_devices.add(device)
             trial_id = uuid.uuid4().hex[:10]
+            _prune_old_trials()
+            with log_lock:
+                trial_logs[trial_id] = deque(maxlen=_MAX_TRIAL_LOGS)
+                trial_log_seq[trial_id] = 0
             trials[trial_id] = {
                 "trial_id": trial_id,
                 "workflow_id": wf_id,
                 "version": version,
                 "device": device,
                 "status": "RUNNING",
+                "interrupted": False,
                 "started_at": time.time(),
             }
-            hub.publish("trial_started", dict(trials[trial_id]))
+            hub.publish("trial_started", _trial_summary(trials[trial_id]))
 
             async def _runner() -> None:
+                loop_ref["loop"] = asyncio.get_running_loop()
+                loop_ref["thread_id"] = threading.get_ident()
+                ctx_token = _CURRENT_TRIAL_ID.set(trial_id)
+                _attach_trial_logging(trial_id)
                 try:
+                    logger.info(
+                        "🚀 真机试跑启动 [trial=%s]：%s v%s · 设备 %s",
+                        trial_id,
+                        wf_id,
+                        version,
+                        device,
+                    )
                     result = await cp.registry.run(
                         wf_id,
                         version=version,
@@ -426,40 +588,157 @@ def create_studio_app(
                         expected_revision=revision,
                         studio_trial=True,
                     )
+                    run_id = result.details.get("run_id")
                     trials[trial_id].update(
                         {
                             "status": result.status,
-                            "run_id": result.details.get("run_id"),
+                            "interrupted": not result.success,
+                            "run_id": run_id,
                             "failure_reason": result.failure_reason,
+                            "steps_completed": result.steps_completed,
+                            "total_steps": result.total_steps,
                             "result": result.as_dict(),
                             "finished_at": time.time(),
                         }
                     )
-                except Exception as exc:
+                    if result.success:
+                        logger.info(
+                            "🏁 真机试跑完成 [trial=%s] · 状态=%s (%s/%s 步)%s",
+                            trial_id,
+                            result.status,
+                            result.steps_completed,
+                            result.total_steps,
+                            f" · run_id={run_id}" if run_id else "",
+                        )
+                    else:
+                        logger.error(
+                            "🛑 真机试跑中断 [trial=%s] · 状态=%s (%s/%s 步)：%s",
+                            trial_id,
+                            result.status,
+                            result.steps_completed,
+                            result.total_steps,
+                            result.failure_reason or "未知原因",
+                        )
+                except asyncio.CancelledError:
                     trials[trial_id].update(
                         {
-                            "status": "FAILED",
-                            "failure_reason": str(exc),
+                            "status": "INTERRUPTED",
+                            "interrupted": True,
+                            "failure_reason": "试跑已中止或服务关闭",
                             "finished_at": time.time(),
                         }
                     )
+                    logger.error(
+                        "🛑 真机试跑中断 [trial=%s] · 状态=INTERRUPTED：试跑已中止或服务关闭",
+                        trial_id,
+                    )
+                    raise
+                except Exception as exc:
+                    error_reason = f"{type(exc).__name__}: {exc}"
+                    trials[trial_id].update(
+                        {
+                            "status": "FAILED",
+                            "interrupted": True,
+                            "failure_reason": error_reason,
+                            "finished_at": time.time(),
+                        }
+                    )
+                    logger.error(
+                        "🛑 真机试跑异常中断 [trial=%s] · 状态=FAILED：%s",
+                        trial_id,
+                        error_reason,
+                    )
                 finally:
+                    if trials[trial_id].get("status") == "RUNNING":
+                        trials[trial_id].update(
+                            {
+                                "status": "INTERRUPTED",
+                                "interrupted": True,
+                                "failure_reason": "试跑意外中断",
+                                "finished_at": time.time(),
+                            }
+                        )
+                        logger.error(
+                            "🛑 真机试跑意外中断 [trial=%s] · 状态=INTERRUPTED",
+                            trial_id,
+                        )
                     running_devices.discard(device)
-                    hub.publish("trial_finished", dict(trials[trial_id]))
+                    trial_tasks_by_id.pop(trial_id, None)
+                    hub.publish("trial_finished", _trial_summary(trials[trial_id]))
+                    _detach_trial_logging(trial_id)
+                    _CURRENT_TRIAL_ID.reset(ctx_token)
 
             task = asyncio.create_task(_runner())
             trial_tasks.add(task)
+            trial_tasks_by_id[trial_id] = task
             task.add_done_callback(trial_tasks.discard)
-            return JSONResponse(trials[trial_id], status_code=202)
+            return JSONResponse(_trial_summary(trials[trial_id]), status_code=202)
         except Exception as exc:
             return _handle_error(exc)
+
+    async def list_trials(request: Request) -> JSONResponse:
+        wf_filter = request.query_params.get("workflow_id")
+        items = [
+            _trial_summary(info)
+            for info in reversed(list(trials.values()))
+            if not wf_filter or info["workflow_id"] == wf_filter
+        ]
+        return JSONResponse({"trials": items})
 
     async def get_trial(request: Request) -> JSONResponse:
         trial_id = request.path_params["trial_id"]
         info = trials.get(trial_id)
         if not info:
             return JSONResponse({"error": "NOT_FOUND", "message": "trial not found"}, status_code=404)
-        return JSONResponse(info)
+        payload = {**info, "log_count": trial_log_seq.get(trial_id, 0)}
+        return JSONResponse(payload)
+
+    async def get_trial_logs(request: Request) -> JSONResponse:
+        try:
+            trial_id = request.path_params["trial_id"]
+            info = trials.get(trial_id)
+            if not info:
+                return JSONResponse({"error": "NOT_FOUND", "message": "trial not found"}, status_code=404)
+            after_raw = request.query_params.get("after", "0")
+            try:
+                after = int(after_raw)
+            except ValueError as exc:
+                raise ControlPlaneError("BAD_REQUEST", "after must be an integer") from exc
+            with log_lock:
+                entries = [item for item in trial_logs.get(trial_id, ()) if item["seq"] > after]
+                next_seq = trial_log_seq.get(trial_id, 0)
+            return JSONResponse(
+                {
+                    "trial": _trial_summary(info),
+                    "logs": entries,
+                    "next_seq": next_seq,
+                }
+            )
+        except Exception as exc:
+            return _handle_error(exc)
+
+    async def cancel_trial(request: Request) -> JSONResponse:
+        try:
+            trial_id = request.path_params["trial_id"]
+            info = trials.get(trial_id)
+            if not info:
+                return JSONResponse({"error": "NOT_FOUND", "message": "trial not found"}, status_code=404)
+            body = await _json_body(request) if await request.body() else {}
+            _confirmed_operator(body)
+            task = trial_tasks_by_id.get(trial_id)
+            if task is None or task.done() or info.get("status") != "RUNNING":
+                return JSONResponse({"trial": _trial_summary(info), "cancelling": False})
+            logger.warning("⏹️ 收到人工中止请求 [trial=%s]，正在中断真机试跑...", trial_id)
+            _append_trial_log(
+                trial_id,
+                "WARNING",
+                __name__,
+                "⏹️ 收到人工中止请求，正在中断真机试跑...",
+            )
+            task.cancel()
+            return JSONResponse({"trial": _trial_summary(info), "cancelling": True})
+        except Exception as exc:
+            return _handle_error(exc)
 
     async def list_runs(request: Request) -> JSONResponse:
         try:
@@ -484,6 +763,80 @@ def create_studio_app(
             file_path = cp.resolve_artifact_path(wf_id, run_id, rel_path)
             media_type, _ = mimetypes.guess_type(str(file_path))
             return FileResponse(file_path, media_type=media_type or "application/octet-stream")
+        except Exception as exc:
+            return _handle_error(exc)
+
+    def _schedules_payload() -> Dict[str, Any]:
+        cfg = load_schedules_config(sched_cfg_path)
+        tz = get_timezone(cfg.get("timezone") or "Asia/Shanghai")
+        today = datetime.now(tz).date()
+        states: Dict[str, Any] = {}
+        latest_batches: Dict[str, Any] = {}
+        for sched in cfg.get("schedules") or []:
+            sid = sched["id"]
+            st = schedule_store.get_schedule_state(sid)
+            states[sid] = {
+                **st,
+                "next_day": next_scheduled_day(sched, today),
+            }
+            recent = schedule_store.list_batches(sid, limit=1)
+            latest_batches[sid] = recent[0] if recent else None
+        profile_file = cfg.get("profile_path") or str(DEFAULT_PROFILES_PATH)
+        return {
+            "config_path": str(sched_cfg_path),
+            "config": cfg,
+            "daemon": schedule_store.daemon_status(),
+            "broker_profiles": list_safe_broker_profiles(profile_file),
+            "states": states,
+            "latest_batches": latest_batches,
+        }
+
+    async def get_schedules(_: Request) -> JSONResponse:
+        try:
+            return JSONResponse(_schedules_payload())
+        except Exception as exc:
+            return _handle_error(exc)
+
+    async def put_schedules(request: Request) -> JSONResponse:
+        try:
+            body = await _json_body(request)
+            raw_cfg = body.get("config") if isinstance(body.get("config"), dict) else body
+            save_schedules_config(sched_cfg_path, raw_cfg)
+            hub.publish("schedules_updated", {})
+            return JSONResponse(_schedules_payload())
+        except Exception as exc:
+            return _handle_error(exc)
+
+    async def resume_schedule_api(request: Request) -> JSONResponse:
+        try:
+            sid = request.path_params["schedule_id"]
+            body = await _json_body(request)
+            if not body.get("confirm"):
+                return JSONResponse(
+                    {
+                        "error": "HUMAN_GATE_REQUIRED",
+                        "message": "解除熔断前需人工核对账户委托，并显式传入 confirm=true",
+                    },
+                    status_code=403,
+                )
+            note = str(body.get("note") or "Studio 人工确认后解除熔断")
+            state = schedule_store.resume_schedule(sid, note=note)
+            hub.publish("schedules_updated", {"schedule_id": sid})
+            return JSONResponse({"schedule_id": sid, "state": state})
+        except Exception as exc:
+            return _handle_error(exc)
+
+    async def list_schedule_batches(request: Request) -> JSONResponse:
+        try:
+            sid = request.path_params["schedule_id"]
+            raw_limit = request.query_params.get("limit", "14")
+            try:
+                limit = max(1, min(60, int(raw_limit)))
+            except ValueError:
+                limit = 14
+            return JSONResponse(
+                {"schedule_id": sid, "batches": schedule_store.list_batches(sid, limit=limit)}
+            )
         except Exception as exc:
             return _handle_error(exc)
 
@@ -546,7 +899,14 @@ def create_studio_app(
         Route("/api/workflows/{workflow_id}/versions/{version:int}/agent-propose", agent_propose, methods=["POST"]),
         Route("/api/workflows/{workflow_id}/versions/{version:int}/trial", start_trial, methods=["POST"]),
         Route("/api/workflows/{workflow_id}/rollback", rollback_version, methods=["POST"]),
+        Route("/api/trials", list_trials, methods=["GET"]),
         Route("/api/trials/{trial_id}", get_trial, methods=["GET"]),
+        Route("/api/trials/{trial_id}/logs", get_trial_logs, methods=["GET"]),
+        Route("/api/trials/{trial_id}/cancel", cancel_trial, methods=["POST"]),
+        Route("/api/schedules", get_schedules, methods=["GET"]),
+        Route("/api/schedules", put_schedules, methods=["PUT"]),
+        Route("/api/schedules/{schedule_id}/resume", resume_schedule_api, methods=["POST"]),
+        Route("/api/schedules/{schedule_id}/batches", list_schedule_batches, methods=["GET"]),
         Route("/api/workflows/{workflow_id}/runs", list_runs, methods=["GET"]),
         Route("/api/workflows/{workflow_id}/runs/{run_id}", get_run_detail, methods=["GET"]),
         Route("/api/workflows/{workflow_id}/runs/{run_id}/artifacts/{rel_path:path}", get_run_artifact, methods=["GET"]),
@@ -582,6 +942,9 @@ def create_studio_app(
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
             if trial_tasks:
+                for task in list(trial_tasks):
+                    if not task.done():
+                        task.cancel()
                 await asyncio.gather(*trial_tasks, return_exceptions=True)
 
     app = Starlette(routes=routes, lifespan=lifespan)
@@ -591,6 +954,23 @@ def create_studio_app(
     if token:
         app.add_middleware(_TokenAuthMiddleware, token=token)
     return app
+
+
+def _configure_studio_terminal_logging() -> None:
+    """Ensure Studio server terminal displays timestamped Mobilerun INFO/ERROR logs."""
+    mobilerun_logger = logging.getLogger("mobilerun")
+    if mobilerun_logger.level == logging.NOTSET or mobilerun_logger.level > logging.INFO:
+        mobilerun_logger.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
+    if mobilerun_logger.handlers:
+        for handler in mobilerun_logger.handlers:
+            if handler.formatter is None:
+                handler.setFormatter(formatter)
+    else:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(formatter)
+        mobilerun_logger.addHandler(handler)
+        mobilerun_logger.propagate = False
 
 
 def run_studio_server(
@@ -603,6 +983,7 @@ def run_studio_server(
     model: Optional[str] = None,
     config_path: Optional[str] = None,
 ) -> None:
+    _configure_studio_terminal_logging()
     app = create_studio_app(
         root,
         startup_token=startup_token,

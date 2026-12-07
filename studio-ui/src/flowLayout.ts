@@ -1,9 +1,9 @@
 import type { WorkflowBranch } from "./types";
 
-export const STEP_WIDTH = 304;
-export const STEP_HEIGHT = 134;
-const ROW_HEIGHT = 176;
-const LANE_OFFSET = (STEP_WIDTH + 64) / 2;
+export const STEP_WIDTH = 340;
+export const STEP_HEIGHT = 78;
+export const ROW_HEIGHT = 112;
+const LANE_OFFSET = (STEP_WIDTH + 56) / 2;
 export const BRANCHED_WIDTH = STEP_WIDTH + LANE_OFFSET * 2;
 
 interface Link {

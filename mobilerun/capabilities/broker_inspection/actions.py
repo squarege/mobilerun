@@ -805,11 +805,17 @@ async def cancel_active_order(player, driver, action, current_state):
     state = current_state or await player.get_current_state_snapshot()
     target = active_cancel_target(state, action)
     if target is None:
+        player.journal.append(
+            "cancel_target",
+            label=action.get("label", "active order"),
+            found=False,
+        )
         raise ValueError("active order was not uniquely identifiable")
     bounds = target["bounds"]
     player.journal.append(
         "cancel_target",
         label=action.get("label", "active order"),
+        found=True,
         text=target.get("text"),
         bounds=bounds,
     )

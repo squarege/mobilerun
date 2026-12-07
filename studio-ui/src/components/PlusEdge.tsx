@@ -43,7 +43,7 @@ export const PlusEdge: React.FC<EdgeProps<PlusFlowEdge>> = ({
         id={id}
         path={edgePath}
         markerEnd={markerEnd}
-        style={{ stroke: data?.taken ? "#2563eb" : "#94a3b8", strokeWidth: data?.taken ? 3 : 2 }}
+        style={{ stroke: data?.taken ? "var(--accent)" : "var(--edge)", strokeWidth: data?.taken ? 2.5 : 1.5 }}
       />
       {data?.choice && (
         <EdgeLabelRenderer>
@@ -68,7 +68,7 @@ export const PlusEdge: React.FC<EdgeProps<PlusFlowEdge>> = ({
             <button
               type="button"
               className="edge-plus-btn"
-              title="在此处插入检查核对或操作步骤"
+              title="在此处插入步骤"
               aria-label={`在第 ${data.insertIndex + 1} 步前插入步骤`}
               onClick={(evt) => {
                 evt.stopPropagation();

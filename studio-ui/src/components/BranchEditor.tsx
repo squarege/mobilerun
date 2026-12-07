@@ -59,22 +59,22 @@ export function BranchEditor({ steps, startingIndex, action, packageName, busy, 
   };
 
   return (
-    <div className="modal-backdrop" onClick={onCancel}>
-      <form className="modal-card branch-editor" role="dialog" aria-modal="true" aria-label="配置条件分支" onClick={(event) => event.stopPropagation()} onSubmit={submit}>
+    <div className="overlay" onMouseDown={onCancel}>
+      <form className="dialog branch-editor" role="dialog" aria-modal="true" aria-label="配置条件分支" onMouseDown={(event) => event.stopPropagation()} onSubmit={submit}>
         <h3>{action ? "配置条件分支" : "插入条件分支"}</h3>
-        <div className="field">
+        <div className="fld">
           <label htmlFor="branch-package">目标应用包名</label>
           <input id="branch-package" value={pkg} onChange={(event) => setPkg(event.target.value)} required />
         </div>
-        <div className="field-row">
-          <div className="field">
+        <div className="grid g2">
+          <div className="fld">
             <label htmlFor="branch-anchor">页面锚点</label>
             <select aria-label="锚点类型" value={anchorField} onChange={(event) => setAnchorField(event.target.value as SelectorField)}>
               {Object.entries(selectorFields).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
             <input id="branch-anchor" value={anchor} onChange={(event) => setAnchor(event.target.value)} required />
           </div>
-          <div className="field">
+          <div className="fld">
             <label htmlFor="branch-target">判断控件</label>
             <select aria-label="判断控件类型" value={targetField} onChange={(event) => setTargetField(event.target.value as SelectorField)}>
               {Object.entries(selectorFields).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -82,13 +82,13 @@ export function BranchEditor({ steps, startingIndex, action, packageName, busy, 
             <input id="branch-target" value={target} onChange={(event) => setTarget(event.target.value)} required />
           </div>
         </div>
-        <div className="field">
+        <div className="fld">
           <label htmlFor="branch-join">汇合后执行</label>
           <select id="branch-join" value={joinId} onChange={(event) => setJoinId(event.target.value)} required>
             {joinChoices.map((step) => <option key={reference(step)} value={reference(step)}>{labelOf(step)}</option>)}
           </select>
         </div>
-        <div className="field">
+        <div className="fld">
           <label htmlFor="branch-else">控件不存在时</label>
           <select id="branch-else" value={selectedElse} onChange={(event) => setElseId(event.target.value)}>
             <option value={joinId}>直接进入汇合步骤</option>
@@ -98,10 +98,10 @@ export function BranchEditor({ steps, startingIndex, action, packageName, busy, 
         <p className="branch-editor-hint">
           控件存在时执行条件之后到「否则入口」之前的步骤。页面锚点缺失、控件重复或观测失败时停下等待核对。
         </p>
-        {saveFailed && <p role="alert" className="banner rose">分支未保存。请检查草稿修订及分支起止步骤。</p>}
+        {saveFailed && <p role="alert" className="callout danger">分支未保存。请检查草稿修订及分支起止步骤。</p>}
         <div className="branch-editor-actions">
-          <button type="button" className="btn" onClick={onCancel}>取消</button>
-          <button type="submit" className="btn primary" disabled={busy || !firstJoin}>保存分支</button>
+          <button type="button" className="btn btn-ghost" onClick={onCancel}>取消</button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !firstJoin}>保存分支</button>
         </div>
       </form>
     </div>

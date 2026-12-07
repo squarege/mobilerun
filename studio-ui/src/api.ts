@@ -4,11 +4,29 @@ import type {
   PatchOperation,
   RunDetail,
   RunSummary,
+  ScheduleBatch,
+  ScheduleRuntimeState,
+  SchedulesConfig,
+  SchedulesPayload,
   SemanticDiff,
   SimulationResult,
+  TrialInfo,
+  TrialLogsResponse,
   WorkflowDetail,
   WorkflowListItem,
 } from "./types";
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
@@ -21,7 +39,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.message || data.error || `HTTP ${resp.status}`);
+    throw new ApiError(data.message || data.error || `HTTP ${resp.status}`, resp.status, data.error);
   }
   return data as T;
 }
@@ -103,7 +121,7 @@ export const api = {
     version: number,
     payload: { device: string; revision: string; confirm: boolean }
   ) =>
-    req<{ trial_id: string; status: string }>(
+    req<TrialInfo>(
       `./api/workflows/${encodeURIComponent(id)}/versions/${version}/trial`,
       {
         method: "POST",
@@ -115,8 +133,36 @@ export const api = {
       `./api/workflows/${encodeURIComponent(id)}/versions/${version}/trial`,
       { method: "POST", body: JSON.stringify({ dry_run: true }) }
     ),
+  listTrials: (workflowId?: string) =>
+    req<{ trials: TrialInfo[] }>(
+      `./api/trials${workflowId ? `?workflow_id=${encodeURIComponent(workflowId)}` : ""}`
+    ),
   getTrial: (id: string) =>
-    req<{ status: string; failure_reason?: string }>(`./api/trials/${encodeURIComponent(id)}`),
+    req<TrialInfo>(`./api/trials/${encodeURIComponent(id)}`),
+  getTrialLogs: (id: string, after = 0) =>
+    req<TrialLogsResponse>(
+      `./api/trials/${encodeURIComponent(id)}/logs?after=${encodeURIComponent(String(after))}`
+    ),
+  cancelTrial: (id: string) =>
+    req<{ trial: TrialInfo; cancelling: boolean }>(
+      `./api/trials/${encodeURIComponent(id)}/cancel`,
+      { method: "POST", body: JSON.stringify({ confirm: true }) }
+    ),
+  getSchedules: () => req<SchedulesPayload>("./api/schedules"),
+  saveSchedules: (config: SchedulesConfig) =>
+    req<SchedulesPayload>("./api/schedules", {
+      method: "PUT",
+      body: JSON.stringify({ config }),
+    }),
+  resumeSchedule: (id: string, note = "") =>
+    req<{ schedule_id: string; state: ScheduleRuntimeState }>(
+      `./api/schedules/${encodeURIComponent(id)}/resume`,
+      { method: "POST", body: JSON.stringify({ confirm: true, note }) }
+    ),
+  listScheduleBatches: (id: string) =>
+    req<{ schedule_id: string; batches: ScheduleBatch[] }>(
+      `./api/schedules/${encodeURIComponent(id)}/batches`
+    ),
   listRuns: (id: string) =>
     req<{ runs: RunSummary[] }>(`./api/workflows/${encodeURIComponent(id)}/runs`),
   getRunDetail: (id: string, runId: string) =>

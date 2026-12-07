@@ -316,6 +316,7 @@ class MacroPlayer:
         deadline = time.monotonic() + self.state_timeout
         last_state = None
         last_result = None
+        wait_logged_at: Optional[float] = None
 
         while True:
             try:
@@ -331,6 +332,11 @@ class MacroPlayer:
                 current_state = None
                 last_result = None
                 if time.monotonic() >= deadline:
+                    logger.error(
+                        "State snapshot timed out before step %s after %.0fs",
+                        step_number,
+                        self.state_timeout,
+                    )
                     return False, None, None
                 await asyncio.sleep(self.state_poll_interval)
                 continue
@@ -344,11 +350,28 @@ class MacroPlayer:
 
             last_state = current_state
             last_result = result
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 logger.error(
                     "State mismatch before step %s: %s", step_number, result.reason
                 )
                 return False, last_state, last_result
+            if wait_logged_at is None:
+                logger.info(
+                    "⏳ Waiting for step %s pre-state (timeout %.0fs): %s",
+                    step_number,
+                    self.state_timeout,
+                    result.reason,
+                )
+                wait_logged_at = now
+            elif now - wait_logged_at >= 10.0:
+                logger.info(
+                    "⏳ Still waiting for step %s pre-state (%.0fs left): %s",
+                    step_number,
+                    max(0.0, deadline - now),
+                    result.reason,
+                )
+                wait_logged_at = now
 
             await asyncio.sleep(self.state_poll_interval)
 
@@ -443,6 +466,7 @@ class MacroPlayer:
             reason=reason,
             screenshot_path=relative_path,
         )
+        logger.info("📸 Captured interruption screenshot: %s", relative_path)
         return relative_path
 
     def _tap_readiness_for(self, action):
@@ -517,11 +541,49 @@ class MacroPlayer:
             if kind != BRANCH_ACTION and kind not in self.action_specs:
                 return self._failed_result(result, 0, f"unknown or disabled action type: {kind!r}")
 
-        recovered = False
-        side_effect_executed = False
-
         logger.info(f"🎬 Starting macro replay: '{description}'")
         logger.info(f"📊 Total actions to execute: {len(actions)} / {total_actions}")
+
+        try:
+            return await self._replay_macro_steps(
+                all_actions=all_actions,
+                actions=actions,
+                plan=plan,
+                result=result,
+                description=description,
+                start_from_step=start_from_step,
+                end_index=end_index,
+            )
+        except asyncio.CancelledError:
+            logger.error(
+                "🛑 Macro replay interrupted [CANCELLED] (%s/%s steps completed)",
+                result.steps_completed,
+                result.total_steps,
+            )
+            raise
+        except Exception as exc:
+            logger.error(
+                "🛑 Macro replay interrupted [ERROR] (%s/%s steps completed): %s: %s",
+                result.steps_completed,
+                result.total_steps,
+                type(exc).__name__,
+                exc,
+            )
+            raise
+
+    async def _replay_macro_steps(
+        self,
+        *,
+        all_actions: list[Dict[str, Any]],
+        actions: list[Dict[str, Any]],
+        plan,
+        result: RunResult,
+        description: str,
+        start_from_step: int,
+        end_index: int,
+    ) -> RunResult:
+        recovered = False
+        side_effect_executed = False
 
         next_index = start_from_step
         for position, action in enumerate(actions):
@@ -533,6 +595,12 @@ class MacroPlayer:
                 self.journal.append(
                     "step", index=step_index, step=step_number, status="SKIPPED",
                     action_type=action_type, action=self._journal_action(action),
+                )
+                logger.info(
+                    "⏭️ Step %s/%s skipped (%s)",
+                    step_number,
+                    result.total_steps,
+                    action_type,
                 )
                 continue
             offset = result.steps_completed
@@ -575,6 +643,13 @@ class MacroPlayer:
                 self.journal.append(
                     "step", index=step_index, step=step_number, status="VERIFIED",
                     action_type=action_type, action=self._journal_action(action),
+                )
+                logger.info(
+                    "🔀 Step %s/%s branch -> %s (%s)",
+                    step_number,
+                    result.total_steps,
+                    choice,
+                    reason,
                 )
                 continue
 
@@ -658,7 +733,7 @@ class MacroPlayer:
                         current_state=current_state or {},
                         remaining_actions=all_actions[step_index:],
                     )
-                    return RunResult(
+                    handoff_result = RunResult(
                         status="FALLBACK_COMPLETED" if fallback else "BLOCKED",
                         total_steps=len(actions),
                         steps_completed=offset,
@@ -668,6 +743,19 @@ class MacroPlayer:
                         failure_reason=None if fallback else "agent handoff failed",
                         journal_path=result.journal_path,
                     )
+                    if fallback:
+                        logger.info(
+                            "🏁 Macro replay finished [FALLBACK_COMPLETED] (%s/%s macro steps before handoff)",
+                            offset,
+                            len(actions),
+                        )
+                    else:
+                        logger.error(
+                            "🛑 Macro replay interrupted [BLOCKED] (%s/%s steps completed): agent handoff failed",
+                            offset,
+                            len(actions),
+                        )
+                    return handoff_result
 
                 if self.on_mismatch != "recover":
                     return self._failed_result(result, offset, self.last_divergence["reason"])
@@ -944,6 +1032,12 @@ class MacroPlayer:
                 await asyncio.sleep(self.delay_between_actions)
 
         result.status = "RECOVERED_AND_RESUMED" if recovered else "MACRO_SUCCESS"
+        logger.info(
+            "🏁 Macro replay finished [%s] (%s/%s steps completed)",
+            result.status,
+            result.steps_completed,
+            result.total_steps,
+        )
         return result
 
     async def _observe_branch(self, action: dict, step_index: int) -> tuple[BranchChoice | None, str]:
@@ -1262,6 +1356,13 @@ class MacroPlayer:
         )
         result.steps_completed = offset
         result.failure_reason = reason
+        logger.error(
+            "🛑 Macro replay interrupted [%s] (%s/%s steps completed): %s",
+            result.status,
+            result.steps_completed,
+            result.total_steps,
+            result.failure_reason,
+        )
         return result
 
 
