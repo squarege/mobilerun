@@ -122,6 +122,11 @@ class MacroPlayer:
             use_tcp = bool(self.tap_readiness)
             self.driver = AndroidDriver(serial=self.device_serial, use_tcp=use_tcp)
             await self.driver.connect()
+            # Real devices fall asleep after a short idle (screen_off_timeout
+            # is commonly 30min), which drops the adb transport and hangs the
+            # first action on a dead shell. Wake the screen if it is off and
+            # pin stay-awake so a run never stalls on a sleeping device.
+            await self._wake_device_if_asleep()
             if getattr(self.driver, "portal", None) is None:
                 # The Portal HTTP server may not be listening yet (e.g. the
                 # accessibility service was just (re)enabled or the app was
@@ -157,6 +162,31 @@ class MacroPlayer:
                     "(ADB-only; Portal unavailable)"
                 )
         return self.driver
+
+    async def _wake_device_if_asleep(self) -> None:
+        """Wake the device only when its screen is off, then pin stay-awake."""
+        device = getattr(self.driver, "device", None)
+        if device is None:
+            return
+        try:
+            awake = False
+            try:
+                power_dump = await device.shell("dumpsys power")
+                awake = (
+                    "mWakefulness=Awake" in power_dump
+                    or "mWakefulness=1" in power_dump
+                    or "Display Power: state=ON" in power_dump
+                )
+            except Exception:
+                # State unreadable: treat as asleep; WAKEUP is a no-op when awake.
+                logger.debug("Could not read device power state", exc_info=True)
+            if not awake:
+                logger.info(f"😴 Device {self.device_serial} screen is off; waking it up")
+                await device.shell("input keyevent KEYCODE_WAKEUP")
+            # Pin stay-awake for the rest of the run (effective while on USB power).
+            await device.shell("svc power stayon true")
+        except Exception:
+            logger.debug("Screen wake/stay-awake failed", exc_info=True)
 
     def load_macro_from_file(self, macro_file_path: str) -> Dict[str, Any]:
         """
