@@ -12,6 +12,7 @@ import type {
   SimulationResult,
   TrialInfo,
   TrialLogsResponse,
+  TrialProfilesResponse,
   WorkflowDetail,
   WorkflowListItem,
 } from "./types";
@@ -116,10 +117,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ target_version: targetVersion, reason, confirm: true }),
     }),
+  listTrialProfiles: () => req<TrialProfilesResponse>("./api/trial-profiles"),
   startTrial: (
     id: string,
     version: number,
-    payload: { device: string; revision: string; confirm: boolean }
+    payload: {
+      device: string;
+      revision: string;
+      profile_source?: string | null;
+      profile_id?: string | null;
+      params?: Record<string, string>;
+    }
   ) =>
     req<TrialInfo>(
       `./api/workflows/${encodeURIComponent(id)}/versions/${version}/trial`,

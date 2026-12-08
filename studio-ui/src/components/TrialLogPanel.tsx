@@ -231,11 +231,17 @@ export const TrialLogPanel: React.FC<TrialLogPanelProps> = ({
 
       {trial && (
         <div className="trial-log-subbar">
-          <span className="trial-log-meta" title={`${trial.workflow_id} v${trial.version} · ${trial.device}`}>
+          <span
+            className="trial-log-meta"
+            title={`${trial.workflow_id} v${trial.version} · ${trial.device}${
+              trial.profile_label ? ` · ${trial.profile_label}` : ""
+            }`}
+          >
             <strong>
               {trial.workflow_id} v{trial.version}
             </strong>
             <span>· {trial.device}</span>
+            {trial.profile_label && <span>· {trial.profile_label}</span>}
           </span>
           {trials.length > 1 && (
             <select

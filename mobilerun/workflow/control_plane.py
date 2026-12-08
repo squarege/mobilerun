@@ -10,13 +10,18 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from mobilerun.capabilities import resolve_capabilities, workflow_capability_names
+from mobilerun.capabilities import (
+    capability_parameter_hints,
+    resolve_capabilities,
+    workflow_capability_names,
+)
 from mobilerun.macro.action_spec import action_name, is_high_risk_action
 from mobilerun.macro.assertions import AssertionVerdict, evaluate_scoped_assertion
 from mobilerun.macro.branches import BRANCH_ACTION, compile_branches, evaluate_branch
@@ -29,6 +34,161 @@ _ASSERT_ACTIONS = frozenset(
     {"assert_scoped_field", "verify_order_status", "verify_money_sum", "verify_nodes_text_equal"}
 )
 _SUBFLOW_ACTIONS = frozenset({"ensure_broker_session", "start_app", "stop_app"})
+_TEMPLATE_VAR_RE = re.compile(r"\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}")
+_SECRET_KEY_TOKENS = ("secret", "password", "token", "key")
+_IGNORED_TEMPLATE_FIELDS = frozenset({"notes", "recovery_notes"})
+
+
+def is_secret_param_name(name: str) -> bool:
+    lower = name.lower()
+    return any(tok in lower for tok in _SECRET_KEY_TOKENS)
+
+
+def extract_template_variable_usages(
+    actions: List[Dict[str, Any]],
+) -> Dict[str, List[tuple[int, str]]]:
+    """Return ordered ``{{var}}`` names mapped to ``(1-based step_no, step_title)`` usages."""
+    usages: Dict[str, List[tuple[int, str]]] = {}
+
+    def _walk(
+        value: Any,
+        seen: set[str],
+        found: List[str],
+        *,
+        is_action_root: bool = False,
+    ) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if is_action_root and key in _IGNORED_TEMPLATE_FIELDS:
+                    continue
+                _walk(item, seen, found)
+        elif isinstance(value, list):
+            for item in value:
+                _walk(item, seen, found)
+        elif isinstance(value, str) and "{{" in value:
+            for match in _TEMPLATE_VAR_RE.finditer(value):
+                var = match.group(1)
+                if var not in seen:
+                    seen.add(var)
+                    found.append(var)
+
+    for idx, action in enumerate(actions):
+        if not isinstance(action, dict):
+            continue
+        found_in_step: List[str] = []
+        _walk(action, set(), found_in_step, is_action_root=True)
+        if not found_in_step:
+            continue
+        raw_title = str(action.get("label") or action.get("intent") or action_name(action) or "").strip()
+        clean_title = _TEMPLATE_VAR_RE.sub("", raw_title).strip(" :：-")
+        if not clean_title:
+            clean_title = action_name(action)
+        step_ref = (idx + 1, clean_title)
+        for var in found_in_step:
+            usages.setdefault(var, []).append(step_ref)
+
+    return usages
+
+
+def extract_template_variables(actions: List[Dict[str, Any]]) -> List[str]:
+    """Return ordered, deduplicated ``{{var}}`` placeholder names used in executable action fields."""
+    return list(extract_template_variable_usages(actions).keys())
+
+
+def _first_non_empty_text(mapping: Dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _fallback_usage_description(usages: List[tuple[int, str]]) -> str:
+    if not usages:
+        return ""
+    step_nums = "、".join(f"#{num}" for num, _ in usages[:3])
+    if len(usages) > 3:
+        step_nums += " 等"
+    first_title = usages[0][1]
+    return f"用于步骤 {step_nums}（{first_title}）" if first_title else f"用于步骤 {step_nums}"
+
+
+def describe_trial_spec(
+    meta: Dict[str, Any],
+    macro: Dict[str, Any],
+    cap_names: List[str],
+) -> Dict[str, Any]:
+    """Describe generic runtime inputs (profile source / parameters) for a workflow trial."""
+    schema = meta.get("parameters") if isinstance(meta.get("parameters"), dict) else {}
+    template_usages = extract_template_variable_usages(macro.get("actions") or [])
+    template_vars = list(template_usages.keys())
+    template_set = set(template_vars)
+    cap_hints = capability_parameter_hints(cap_names)
+
+    def _resolve_meta(name: str, raw_spec: Any) -> tuple[str, str]:
+        spec_dict = raw_spec if isinstance(raw_spec, dict) else {}
+        hint = cap_hints.get(name) or {}
+        label = _first_non_empty_text(spec_dict, ("label", "title")) or _first_non_empty_text(
+            hint, ("label", "title")
+        )
+        description = (
+            _first_non_empty_text(spec_dict, ("description", "note", "hint"))
+            or _first_non_empty_text(hint, ("description", "note", "hint"))
+            or _fallback_usage_description(template_usages.get(name) or [])
+        )
+        return label, description
+
+    param_specs: List[Dict[str, Any]] = []
+    seen_params: set[str] = set()
+    for name, raw_spec in schema.items():
+        if not isinstance(name, str) or not name:
+            continue
+        seen_params.add(name)
+        default_val: Optional[str] = None
+        required = False
+        if isinstance(raw_spec, dict):
+            required = bool(raw_spec.get("required", False))
+            if raw_spec.get("default") is not None:
+                default_val = str(raw_spec["default"])
+        if name in template_set and default_val is None:
+            required = True
+        label, description = _resolve_meta(name, raw_spec)
+        param_specs.append(
+            {
+                "name": name,
+                "label": label,
+                "description": description,
+                "required": required,
+                "default": default_val,
+                "sensitive": is_secret_param_name(name),
+                "from_template": name in template_set,
+                "from_schema": True,
+            }
+        )
+
+    for name in template_vars:
+        if name in seen_params:
+            continue
+        seen_params.add(name)
+        label, description = _resolve_meta(name, None)
+        param_specs.append(
+            {
+                "name": name,
+                "label": label,
+                "description": description,
+                "required": True,
+                "default": None,
+                "sensitive": is_secret_param_name(name),
+                "from_template": True,
+                "from_schema": False,
+            }
+        )
+
+    profile_source = "broker_profiles" if "broker_inspection" in cap_names else None
+    return {
+        "profile_source": profile_source,
+        "parameters": param_specs,
+    }
 
 
 class ControlPlaneError(ValueError):
@@ -177,7 +337,12 @@ def _logistics_demo_template() -> Dict[str, Any]:
     return {
         "name": "查询指定物流单并核查派送状态",
         "parameters": {
-            "waybill_no": {"default": "SF1234567890", "required": True},
+            "waybill_no": {
+                "label": "运单号",
+                "description": "要查询的物流运单编号",
+                "default": "SF1234567890",
+                "required": True,
+            },
         },
         "capabilities": [],
         "entry_check": {"type": "package", "package": pkg},
@@ -368,6 +533,7 @@ class WorkflowControlPlane:
             "entry_check": meta.get("entry_check") or {},
             "completion_check": meta.get("completion_check") or {},
             "validation": report.as_dict(),
+            "trial_spec": describe_trial_spec(meta, macro, cap_names),
             "nodes": nodes,
             "branches": describe_branches(actions),
             "draft_history": meta.get("draft_history") or [],

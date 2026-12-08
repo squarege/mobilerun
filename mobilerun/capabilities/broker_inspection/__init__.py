@@ -39,3 +39,46 @@ ACTIONS = {
 }
 
 RECOVERY_RULES = recovery.RECOVERY_RULES
+
+PARAMETER_HINTS: dict[str, dict[str, str]] = {
+    "broker_name": {
+        "label": "券商名称",
+        "description": "登录页要匹配的券商卡片名称",
+    },
+    "password_secret_id": {
+        "label": "交易密码凭证",
+        "description": "本地凭证库中的密码引用 ID，仅服务端解析",
+    },
+    "stock_code": {
+        "label": "证券代码",
+        "description": "下单页输入的 6 位股票或 ETF 代码",
+    },
+    "quantity": {
+        "label": "委托数量",
+        "description": "买入下单股数（通常为 100 股整数倍）",
+    },
+    "pending_statuses": {
+        "label": "在途委托状态",
+        "description": "下单后视为有效的状态文案，多项用 | 分隔，支持 前缀(*) 通配",
+    },
+    "target_texts": {
+        "label": "委托核验目标",
+        "description": "在委托列表中定位本次标的行的匹配文案，多项用 | 分隔",
+    },
+    "history_header_text": {
+        "label": "历史区标题",
+        "description": "撤单页分隔当前与历史委托的标题，仅撤其上方记录",
+    },
+    "active_cancel_texts": {
+        "label": "可撤单按钮文案",
+        "description": "允许点击的撤单文案白名单，多项用 | 分隔（如 撤买|全撤）",
+    },
+    "cancel_target_text": {
+        "label": "优先撤单文案",
+        "description": "存在多种撤单按钮时优先精确匹配的文本",
+    },
+    "cancelled_statuses": {
+        "label": "已撤单状态",
+        "description": "撤单后视为成功的终态文案，多项用 | 分隔，支持 前缀(*) 通配",
+    },
+}

@@ -41,13 +41,18 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
-from mobilerun.workflow.control_plane import ControlPlaneError, WorkflowControlPlane
+from mobilerun.workflow.control_plane import (
+    ControlPlaneError,
+    WorkflowControlPlane,
+    is_secret_param_name,
+)
 from mobilerun.workflow.scheduler import (
     DEFAULT_PROFILES_PATH,
     DEFAULT_SCHEDULES_PATH,
     ScheduleStore,
     get_timezone,
     list_safe_broker_profiles,
+    load_broker_profiles,
     load_schedules_config,
     next_scheduled_day,
     save_schedules_config,
@@ -190,6 +195,7 @@ def create_studio_app(
     model: Optional[str] = None,
     config_path: Optional[str] = None,
     schedules_path: str | Path = DEFAULT_SCHEDULES_PATH,
+    profiles_path: Optional[str | Path] = None,
     agent: Optional[StudioPatchAgent] = None,
     static_dir: Optional[Path] = None,
 ) -> Starlette:
@@ -197,6 +203,39 @@ def create_studio_app(
     cp = WorkflowControlPlane(root)
     sched_cfg_path = Path(schedules_path)
     schedule_store = ScheduleStore(cp.root)
+
+    def _resolve_profiles_path() -> Path:
+        if profiles_path is not None:
+            return Path(profiles_path)
+        try:
+            cfg = load_schedules_config(sched_cfg_path)
+            return Path(cfg.get("profile_path") or DEFAULT_PROFILES_PATH)
+        except Exception:
+            return Path(DEFAULT_PROFILES_PATH)
+
+    def _list_trial_profile_sources() -> Dict[str, list[Dict[str, Any]]]:
+        raw_brokers = load_broker_profiles(_resolve_profiles_path())
+        broker_items = []
+        for broker_id, profile in raw_brokers.items():
+            detail_parts = [
+                str(profile[k])
+                for k in ("stock_code", "quantity")
+                if profile.get(k) not in (None, "")
+            ]
+            broker_items.append(
+                {
+                    "id": broker_id,
+                    "label": str(profile.get("broker_name") or broker_id),
+                    "detail": " · ".join(detail_parts),
+                    "params": {
+                        k: str(v)
+                        for k, v in profile.items()
+                        if v is not None and not is_secret_param_name(k)
+                    },
+                    "provided_keys": sorted({"broker_id", *profile.keys()}),
+                }
+            )
+        return {"broker_profiles": broker_items}
     patch_agent = agent or StudioPatchAgent(
         cp, provider=provider, model=model, config_path=config_path
     )
@@ -222,6 +261,9 @@ def create_studio_app(
             "workflow_id": info["workflow_id"],
             "version": info["version"],
             "device": info["device"],
+            "profile_id": info.get("profile_id"),
+            "profile_label": info.get("profile_label"),
+            "on_divergence": info.get("on_divergence"),
             "status": info["status"],
             "interrupted": bool(info.get("interrupted", False)),
             "started_at": info["started_at"],
@@ -503,6 +545,12 @@ def create_studio_app(
         except Exception as exc:
             return _handle_error(exc)
 
+    async def list_trial_profiles(_: Request) -> JSONResponse:
+        try:
+            return JSONResponse({"sources": _list_trial_profile_sources()})
+        except Exception as exc:
+            return _handle_error(exc)
+
     async def start_trial(request: Request) -> JSONResponse:
         try:
             wf_id = request.path_params["workflow_id"]
@@ -514,30 +562,90 @@ def create_studio_app(
                     "VALIDATION_FAILED",
                     "工作流静态校验未通过：" + "; ".join(wf["validation"]["errors"]),
                 )
-            is_risky = "broker_inspection" in wf["capabilities"] or any(
-                node["node_kind"] == "risk" for node in wf["nodes"]
-            )
+            trial_spec = wf.get("trial_spec") or {}
             if body.get("dry_run") is True:
-                return JSONResponse({
-                    "status": "DRY_RUN", "version": version, "revision": wf["revision"],
-                    "validation": wf["validation"], "live_trial_allowed": not is_risky,
-                })
-            if is_risky:
-                raise ControlPlaneError(
-                    "SIDE_EFFECT_GUARD", "券商或高风险工作流请通过专用 CLI 完成人工确认后执行", status_code=409,
+                return JSONResponse(
+                    {
+                        "status": "DRY_RUN",
+                        "version": version,
+                        "revision": wf["revision"],
+                        "validation": wf["validation"],
+                        "live_trial_allowed": True,
+                        "trial_spec": trial_spec,
+                    }
                 )
             device = body.get("device")
             if not isinstance(device, str) or not device.strip():
                 raise ControlPlaneError("DEVICE_REQUIRED", "请选择一台在线设备")
-            _confirmed_operator(body)
-            if body.get("on_divergence", "stop") != "stop":
-                raise ControlPlaneError("BAD_REQUEST", "Studio 真机试跑遇到分歧会停止")
+            on_divergence = str(body.get("on_divergence") or "stop")
+            if on_divergence not in {"stop", "recover"}:
+                raise ControlPlaneError("BAD_REQUEST", "on_divergence 仅支持 stop 或 recover")
             revision = _required_revision(body)
             if revision != wf["revision"]:
                 raise ControlPlaneError("REVISION_CONFLICT", "工作流已变化，请重新审阅", status_code=409)
-            params = body.get("params") or {}
-            if not isinstance(params, dict):
+            raw_params = body.get("params") or {}
+            if not isinstance(raw_params, dict):
                 raise ControlPlaneError("BAD_REQUEST", "params must be an object")
+
+            profile_id_raw = body.get("profile_id")
+            profile_id = str(profile_id_raw).strip() if profile_id_raw is not None else ""
+            profile_source = str(
+                body.get("profile_source") or trial_spec.get("profile_source") or ""
+            ).strip()
+            merged_params: Dict[str, Any] = {}
+            profile_label: Optional[str] = None
+            if profile_id:
+                if profile_source != "broker_profiles":
+                    raise ControlPlaneError(
+                        "BAD_REQUEST",
+                        f"不支持的配置档案源：{profile_source or '(空)'}",
+                    )
+                profiles = load_broker_profiles(_resolve_profiles_path())
+                profile = profiles.get(profile_id)
+                if not isinstance(profile, dict):
+                    raise ControlPlaneError("PROFILE_NOT_FOUND", f"未找到配置档案：{profile_id}")
+                merged_params.update(profile)
+                merged_params["broker_id"] = profile_id
+                broker_name = str(profile.get("broker_name") or profile_id)
+                profile_label = (
+                    f"{broker_name} ({profile_id})" if broker_name != profile_id else profile_id
+                )
+
+            for key, value in raw_params.items():
+                if not isinstance(key, str) or not key or value is None:
+                    continue
+                text_val = str(value)
+                if text_val == "" and key in merged_params:
+                    continue
+                merged_params[key] = value
+
+            declared_schema = (
+                wf.get("parameters") if isinstance(wf.get("parameters"), dict) else {}
+            )
+            for name, spec in declared_schema.items():
+                if (
+                    name not in merged_params
+                    and isinstance(spec, dict)
+                    and spec.get("default") is not None
+                ):
+                    merged_params[name] = spec["default"]
+
+            if declared_schema:
+                merged_params = {k: v for k, v in merged_params.items() if k in declared_schema}
+
+            missing_params = [
+                p["name"]
+                for p in (trial_spec.get("parameters") or [])
+                if p.get("required") and not str(merged_params.get(p["name"]) or "").strip()
+            ]
+            if missing_params:
+                hint = (
+                    f"请先选择券商配置档案或补全参数：{', '.join(missing_params)}"
+                    if trial_spec.get("profile_source") == "broker_profiles" and not profile_id
+                    else f"缺少必填试跑参数：{', '.join(missing_params)}"
+                )
+                raise ControlPlaneError("PARAMS_REQUIRED", hint)
+
             if not any(
                 info.get("serial") == device and info.get("state") == "device"
                 for info in await cp.list_devices()
@@ -556,6 +664,9 @@ def create_studio_app(
                 "workflow_id": wf_id,
                 "version": version,
                 "device": device,
+                "profile_id": profile_id or None,
+                "profile_label": profile_label,
+                "on_divergence": on_divergence,
                 "status": "RUNNING",
                 "interrupted": False,
                 "started_at": time.time(),
@@ -569,24 +680,34 @@ def create_studio_app(
                 _attach_trial_logging(trial_id)
                 try:
                     logger.info(
-                        "🚀 真机试跑启动 [trial=%s]：%s v%s · 设备 %s",
+                        "🚀 真机试跑启动 [trial=%s]：%s v%s · 设备 %s%s",
                         trial_id,
                         wf_id,
                         version,
                         device,
+                        f" · 档案 {profile_label}" if profile_label else "",
                     )
                     result = await cp.registry.run(
                         wf_id,
                         version=version,
                         device_serial=device,
-                        on_divergence="stop",
+                        on_divergence=on_divergence,
                         allow_draft=True,
-                        params=params,
+                        params=merged_params,
                         provider=provider,
                         model=model,
                         config_path=config_path,
                         expected_revision=revision,
                         studio_trial=True,
+                        trigger={
+                            "source": "studio_trial",
+                            "trial_id": trial_id,
+                            **(
+                                {"profile_source": profile_source, "profile_id": profile_id}
+                                if profile_id
+                                else {}
+                            ),
+                        },
                     )
                     run_id = result.details.get("run_id")
                     trials[trial_id].update(
@@ -900,6 +1021,7 @@ def create_studio_app(
         Route("/api/workflows/{workflow_id}/versions/{version:int}/trial", start_trial, methods=["POST"]),
         Route("/api/workflows/{workflow_id}/rollback", rollback_version, methods=["POST"]),
         Route("/api/trials", list_trials, methods=["GET"]),
+        Route("/api/trial-profiles", list_trial_profiles, methods=["GET"]),
         Route("/api/trials/{trial_id}", get_trial, methods=["GET"]),
         Route("/api/trials/{trial_id}/logs", get_trial_logs, methods=["GET"]),
         Route("/api/trials/{trial_id}/cancel", cancel_trial, methods=["POST"]),

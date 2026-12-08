@@ -337,7 +337,14 @@ def test_split_broker_workflow_and_warm_start_app(tmp_path):
             {"action_type": "tap_selector", "selector": {"text": "持仓"}, "pre_state": {}},
             {"action_type": "verify_money_sum", "label": "pre_order_funds_check", "evidence_role": "funds_pre", "sources": [{"x": 100, "y": 100}], "target": {"x": 200, "y": 200}, "pre_state": {}},
             {"action_type": "tap_selector", "selector": {"text": "买入"}, "risk": "high", "pre_state": {}},
-            {"action_type": "tap_selector", "selector": {"text": "撤单"}, "evidence_role": "order", "pre_state": {}},
+            {
+                "action_type": "tap_selector",
+                "x": 540,
+                "y": 316,
+                "selector": {"resource_id": "com.example.trade:id/btn", "text": "撤单"},
+                "evidence_role": "order",
+                "pre_state": {},
+            },
             {"action_type": "verify_order_status", "phase": "pending", "status_texts": "已申报", "pre_state": {}},
             {"action_type": "cancel_active_order", "history_header_text": "其他", "risk": "high", "pre_state": {"phone_state": {"package": "com.example.trade"}}},
             {"action_type": "tap_selector", "selector": {"text": "确认撤单"}, "risk": "high", "pre_state": {}},
@@ -362,7 +369,14 @@ def test_split_broker_workflow_and_warm_start_app(tmp_path):
         Path(registry.inspect("broker-morning-cancel")["macro_path"]).read_text(encoding="utf-8")
     )
     assert cancel_macro["actions"][0]["cold_start"] is False
+    assert cancel_macro["actions"][2]["selector"] == {"text": "撤单"}
+    assert "x" not in cancel_macro["actions"][2] and "y" not in cancel_macro["actions"][2]
     assert all(a["action_type"] != "stop_app" for a in cancel_macro["actions"])
+    verify_macro = json.loads(
+        Path(registry.inspect("broker-morning-verify")["macro_path"]).read_text(encoding="utf-8")
+    )
+    assert verify_macro["actions"][2]["selector"] == {"text": "撤单"}
+    assert "x" not in verify_macro["actions"][2] and "y" not in verify_macro["actions"][2]
 
     # Warm start_app skips am force-stop and monkey when already in foreground.
     shell = AsyncMock(return_value="ok")

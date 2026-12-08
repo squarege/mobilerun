@@ -39,6 +39,34 @@ export interface ValidationReport {
   action_count: number;
 }
 
+export interface TrialParameterSpec {
+  name: string;
+  label?: string;
+  description?: string;
+  required: boolean;
+  default: string | null;
+  sensitive: boolean;
+  from_template: boolean;
+  from_schema: boolean;
+}
+
+export interface WorkflowTrialSpec {
+  profile_source: string | null;
+  parameters: TrialParameterSpec[];
+}
+
+export interface TrialProfileOption {
+  id: string;
+  label: string;
+  detail: string;
+  params: Record<string, string>;
+  provided_keys: string[];
+}
+
+export interface TrialProfilesResponse {
+  sources: Record<string, TrialProfileOption[]>;
+}
+
 export interface WorkflowDetail {
   id: string;
   name: string;
@@ -56,6 +84,7 @@ export interface WorkflowDetail {
   entry_check: Record<string, unknown>;
   completion_check: Record<string, unknown>;
   validation: ValidationReport;
+  trial_spec?: WorkflowTrialSpec;
   nodes: StepCard[];
   branches: WorkflowBranch[];
   draft_history: Array<{
@@ -201,6 +230,9 @@ export interface TrialInfo {
   workflow_id: string;
   version: number;
   device: string;
+  profile_id?: string | null;
+  profile_label?: string | null;
+  on_divergence?: string | null;
   status: string;
   interrupted?: boolean;
   started_at: number;

@@ -17,6 +17,7 @@ import { BranchEditor } from "./components/BranchEditor";
 import { Inspector, type ChatItem, type InspectorTab } from "./components/Inspector";
 import { PlusEdge, type PlusFlowEdge } from "./components/PlusEdge";
 import { ScheduleModal } from "./components/ScheduleModal";
+import { TrialDialog, type TrialLaunchOptions } from "./components/TrialDialog";
 import { classifyTrialState, TrialLogPanel } from "./components/TrialLogPanel";
 import { Dialog, Icon, Segmented, StatusDot, type IconName } from "./components/ui";
 import { BRANCHED_WIDTH, layoutFlow, STEP_HEIGHT, STEP_WIDTH } from "./flowLayout";
@@ -32,6 +33,7 @@ import type {
   SemanticDiff,
   TrialInfo,
   TrialLogEntry,
+  TrialProfileOption,
   WorkflowDetail,
   WorkflowListItem,
 } from "./types";
@@ -179,6 +181,8 @@ export default function App() {
   const [schedulesLoading, setSchedulesLoading] = useState(false);
   const [schedulesError, setSchedulesError] = useState<string | null>(null);
   const [savingSchedules, setSavingSchedules] = useState(false);
+  const [trialProfilesBySource, setTrialProfilesBySource] = useState<Record<string, TrialProfileOption[]>>({});
+  const [trialProfilesLoading, setTrialProfilesLoading] = useState(false);
   const [newWfId, setNewWfId] = useState("logistics-waybill-check");
   const [newWfName, setNewWfName] = useState("查询指定物流单并核查状态");
   const [newWfTemplate, setNewWfTemplate] = useState<"logistics_demo" | "blank">("logistics_demo");
@@ -355,6 +359,18 @@ export default function App() {
     fetchTrialLogsRef.current = fetchTrialLogs;
     notifyRef.current = notify;
   }, [refreshList, activateTrialView, applyTrialFinished, mergeTrialLogs, fetchTrialLogs, notify]);
+
+  const refreshTrialProfiles = useCallback(async () => {
+    setTrialProfilesLoading(true);
+    try {
+      const res = await api.listTrialProfiles();
+      setTrialProfilesBySource(res.sources || {});
+    } catch {
+      // ignore transient errors; manual parameter entry remains available
+    } finally {
+      setTrialProfilesLoading(false);
+    }
+  }, []);
 
   const refreshSchedules = useCallback(async () => {
     setSchedulesLoading(true);
@@ -698,7 +714,7 @@ export default function App() {
     }
   };
 
-  const handleTrialRun = async () => {
+  const handleTrialRun = async (options: TrialLaunchOptions = {}) => {
     if (!workflow || !selectedDevice || trialDevice) return;
     setDialog(null);
     setBusy(true);
@@ -708,13 +724,20 @@ export default function App() {
       const res = await api.startTrial(workflow.id, workflow.version, {
         device: selectedDevice,
         revision: workflow.revision,
-        confirm: true,
+        profile_source: options.profile_source,
+        profile_id: options.profile_id,
+        params: options.params,
       });
       runningTrialIdRef.current = res.trial_id;
       setRunningTrialId(res.trial_id);
       setCancellingTrial(false);
       activateTrialView(res, true);
-      setLastCli(`mobilerun workflow run ${workflow.id} --version ${workflow.version} --allow-draft --device ${selectedDevice}`);
+      const draftFlag = workflow.status === "draft" ? " --allow-draft" : "";
+      setLastCli(
+        options.profile_source === "broker_profiles" && options.profile_id
+          ? `mobilerun workflow broker-run --workflow ${workflow.id} --version ${workflow.version} --broker ${options.profile_id} --device ${selectedDevice}${draftFlag} --confirm-side-effect`
+          : `mobilerun workflow run ${workflow.id} --version ${workflow.version}${draftFlag} --device ${selectedDevice}`
+      );
       notify("emerald", "试跑已开始，下方日志实时更新");
     } catch (err) {
       notify("rose", err instanceof Error ? err.message : String(err));
@@ -754,8 +777,8 @@ export default function App() {
     if (!workflow) return;
     setOpenMenu(null);
     try {
-      const result = await api.dryRun(workflow.id, workflow.version);
-      notify("emerald", result.live_trial_allowed ? "离线校验通过" : "离线校验通过（此工作流需通过券商或专用 CLI 在真机执行）");
+      await api.dryRun(workflow.id, workflow.version);
+      notify("emerald", "离线校验通过，可直接点击「试跑」");
     } catch (err) {
       notify("rose", err instanceof Error ? err.message : String(err));
     }
@@ -783,13 +806,9 @@ export default function App() {
       ? "试跑进行中"
       : !workflow.validation.valid
         ? "工作流校验未通过"
-        : workflow.capabilities.includes("broker_inspection")
-          ? "券商巡检类工作流请使用 CLI 或定时计划执行"
-          : workflow.nodes.some((n) => n.node_kind === "risk")
-            ? "包含高风险步骤，Studio 不允许直接试跑"
-            : !selectedDevice
-              ? "请先选择一台设备"
-              : null;
+        : !selectedDevice
+          ? "请先选择一台设备"
+          : null;
 
   const displayedBranches = previewProposal?.proposal.preview_branches ?? workflow?.branches;
   const canInsertBranch = (index: number) =>
@@ -1265,7 +1284,21 @@ export default function App() {
               type="button"
               className="btn btn-secondary"
               disabled={!!trialBlockReason || busy}
-              onClick={() => setDialog({ kind: "trial" })}
+              onClick={() => {
+                const needsInput = Boolean(
+                  workflow?.trial_spec?.profile_source ||
+                    (workflow?.trial_spec?.parameters?.length ?? 0) > 0 ||
+                    workflow?.capabilities.includes("broker_inspection")
+                );
+                if (!needsInput) {
+                  void handleTrialRun();
+                  return;
+                }
+                if (workflow?.trial_spec?.profile_source || workflow?.capabilities.includes("broker_inspection")) {
+                  void refreshTrialProfiles();
+                }
+                setDialog({ kind: "trial" });
+              }}
             >
               {trialDevice ? (
                 <>
@@ -1573,34 +1606,16 @@ export default function App() {
 
       {/* ---------- Dialogs ---------- */}
       {dialog?.kind === "trial" && workflow && (
-        <Dialog
-          title="开始真机试跑？"
-          description="将在所选设备上真实执行操作。试跑过程中可以随时中止。"
+        <TrialDialog
+          workflow={workflow}
+          device={selectedDevice}
+          busy={busy}
+          profilesBySource={trialProfilesBySource}
+          profilesLoading={trialProfilesLoading}
+          onRefreshProfiles={() => void refreshTrialProfiles()}
           onClose={() => setDialog(null)}
-          footer={
-            <>
-              <button type="button" className="btn btn-ghost" onClick={() => setDialog(null)}>
-                取消
-              </button>
-              <button type="button" className="btn btn-primary" disabled={busy} onClick={handleTrialRun}>
-                <Icon name="play" size={13} /> 开始试跑
-              </button>
-            </>
-          }
-        >
-          <dl className="kv">
-            <dt>工作流</dt>
-            <dd>{workflow.name}</dd>
-            <dt>版本</dt>
-            <dd>
-              v{workflow.version} · {isDraft ? "草稿" : "线上"}
-            </dd>
-            <dt>设备</dt>
-            <dd className="mono">{selectedDevice}</dd>
-            <dt>步骤数</dt>
-            <dd>{workflow.nodes.length}</dd>
-          </dl>
-        </Dialog>
+          onStart={handleTrialRun}
+        />
       )}
 
       {dialog?.kind === "cancelTrial" && (

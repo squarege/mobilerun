@@ -1917,6 +1917,13 @@ def split_broker_workflow(
     fast_session["login_settle_polls"] = 15
     cancel_tab = copy.deepcopy(actions[cancel_tab_idx])
     cancel_tab.pop("evidence_role", None)
+    # After ensure_broker_session, the app may land on the account overview page
+    # (menu_withdrawal_text) rather than a subpage top bar (btn); match by text
+    # only and drop subpage coordinates so both layouts resolve uniquely.
+    cancel_tab_text = str((cancel_tab.get("selector") or {}).get("text") or "撤单")
+    cancel_tab["selector"] = {"text": cancel_tab_text}
+    cancel_tab.pop("x", None)
+    cancel_tab.pop("y", None)
     cancel_order = copy.deepcopy(actions[cancel_order_idx])
     cancel_order["settle_seconds"] = 1.2
     cancel_confirm = copy.deepcopy(actions[cancel_confirm_idx])
@@ -1939,8 +1946,7 @@ def split_broker_workflow(
 
     # Stage 3: Read-only Verify (warm start, switch broker, verify cancelled status + post-cancel funds)
     verify_session = copy.deepcopy(actions[session_idx])
-    verify_tab = copy.deepcopy(actions[cancel_tab_idx])
-    verify_tab.pop("evidence_role", None)
+    verify_tab = copy.deepcopy(cancel_tab)
     verify_actions = [
         copy.deepcopy(warm_start),
         verify_session,

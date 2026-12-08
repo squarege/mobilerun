@@ -1375,3 +1375,114 @@ details.raw summary:hover { color: var(--text); }
   .sched-nav { border-right: none; border-bottom: 1px solid var(--border); max-height: 200px; }
   .sched-editor-inner { padding: 16px; }
 }
+
+/* =========================================================
+   Trial Parameter Dialog (profiles & template params)
+   ========================================================= */
+.trial-section {
+  margin-top: 14px;
+}
+.trial-section:first-child {
+  margin-top: 0;
+}
+.trial-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.trial-profile-summary {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.trial-link-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.trial-link-btn:hover {
+  text-decoration: underline;
+}
+.trial-params-box {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.trial-param-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 320px;
+  padding-right: 2px;
+  overflow-y: auto;
+}
+.trial-param-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.trial-param-label {
+  font-size: 12px;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.trial-param-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+.trial-param-key {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--subtle);
+  background: var(--surface-2);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.trial-param-desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--subtle);
+}
+.trial-req {
+  color: var(--danger);
+  font-weight: 600;
+}
+.trial-secret-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  font-size: 12px;
+}
+.trial-missing-hint {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 12px;
+}

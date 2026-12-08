@@ -1262,7 +1262,7 @@ class MacroPlayer:
         """Let transient overlays settle before classifying a tracked field as ambiguous."""
         if not target:
             return observed
-        timeout = max(0.0, min(float(action.get("target_ready_seconds", 3)), 10.0))
+        timeout = max(0.0, min(float(action.get("target_ready_seconds", 8)), 15.0))
         deadline = time.monotonic() + timeout
         while True:
             count = len(self._input_target_matches(observed, target))

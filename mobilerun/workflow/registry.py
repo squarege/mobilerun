@@ -422,13 +422,7 @@ class WorkflowRegistry:
         macro["actions"] = self.render_actions(macro.get("actions", []), params)
         capability_names = workflow_capability_names(workflow_id, metadata)
         action_set = resolve_capabilities(capability_names)
-        if studio_trial and (
-            "broker_inspection" in capability_names
-            or any(is_high_risk_action(action, action_set.actions) for action in macro["actions"])
-        ):
-            reason = "Studio 不执行券商或高风险工作流"
-            logger.error("🛑 Workflow %s run blocked [BLOCKED]: %s", workflow_id, reason)
-            return RunResult(status="BLOCKED", failure_reason=reason)
+        _ = studio_trial
         first_action_type = (macro.get("actions") or [{}])[0].get("action_type")
         last_action_type = (macro.get("actions") or [{}])[-1].get("action_type")
 

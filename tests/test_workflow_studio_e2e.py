@@ -550,7 +550,7 @@ def test_studio_refuses_rollback_to_draft_and_rejects_stale_patch(tmp_path):
         assert client.post(patch, json={"operations": edit, "revision": original}).status_code == 409
 
 
-def test_studio_never_dispatches_high_risk_or_duplicate_trials(tmp_path):
+def test_studio_rejects_stale_revision_missing_device_and_duplicate_trials(tmp_path):
     import threading
 
     app = create_studio_app(tmp_path, startup_token="")
@@ -584,12 +584,12 @@ def test_studio_never_dispatches_high_risk_or_duplicate_trials(tmp_path):
         ordinary = create_and_trial("ordinary-demo", {"action_type": "wait", "duration": 1})
         try:
             revision = client.get(f"{base}/ordinary-demo").json()["revision"]
-            launch = {"device": "test-device", "confirm": True, "revision": revision}
-            assert client.post(risky, json=launch).status_code == 409
-            assert client.post(ordinary, json={"confirm": True}).status_code == 400
+            launch = {"device": "test-device", "revision": revision}
+            assert client.post(risky, json=launch).status_code == 409  # stale revision
+            assert client.post(ordinary, json={}).status_code == 400  # missing device
             assert client.post(ordinary, json=launch).status_code == 202
             assert entered.wait(1)
-            assert client.post(ordinary, json=launch).status_code == 409
+            assert client.post(ordinary, json=launch).status_code == 409  # device busy
             assert registry.run.await_count == 1
         finally:
             released.set()
@@ -933,3 +933,221 @@ def test_studio_trial_sse_streams_live_logs_and_cancel_marks_interrupted(tmp_pat
                 await serving
 
     asyncio.run(exercise())
+
+
+def test_studio_generic_trial_profiles_and_params(tmp_path):
+    import time
+
+    import yaml
+
+    profiles_file = tmp_path / "profiles.yaml"
+    profiles_file.write_text(
+        yaml.safe_dump(
+            {
+                "brokers": {
+                    "broker_a": {
+                        "broker_name": "AlphaBroker",
+                        "password_secret_id": "secret_ref_alpha_only_on_server",
+                        "stock_code": "000001",
+                        "quantity": "100",
+                        "cancelled_statuses": "全部撤单",
+                        "target_texts": "000001",
+                    }
+                }
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_studio_app(
+        tmp_path / "workflows",
+        startup_token="",
+        profiles_path=profiles_file,
+    )
+    cp = app.state.control_plane
+    cp.list_devices = AsyncMock(return_value=[{"serial": "dev-trial-1", "state": "device"}])
+
+    # 1) Staged broker workflow with high-risk step (like broker-morning-place / cancel)
+    place_wf = cp.create_workflow(
+        "broker-stage-place",
+        name="Staged Place Demo",
+        capabilities=["broker_inspection"],
+        steps=[
+            {
+                "action_type": "ensure_broker_session",
+                "broker_name": "{{broker_name}}",
+                "secret_id": "{{password_secret_id}}",
+                "pre_state": {},
+            },
+            {
+                "action_type": "input_text",
+                "text": "{{stock_code}}",
+                "pre_state": {},
+            },
+            {
+                "action_type": "input_text",
+                "text": "{{quantity}}",
+                "pre_state": {},
+            },
+            {
+                "action_type": "tap",
+                "x": 100,
+                "y": 100,
+                "risk": "high",
+                "label": "确认买入",
+                "pre_state": {},
+            },
+        ],
+    )
+    assert place_wf["trial_spec"]["profile_source"] == "broker_profiles"
+    params_by_name = {p["name"]: p for p in place_wf["trial_spec"]["parameters"]}
+    assert list(params_by_name.keys()) == [
+        "broker_name",
+        "password_secret_id",
+        "stock_code",
+        "quantity",
+    ]
+    assert params_by_name["password_secret_id"]["sensitive"] is True
+    assert params_by_name["quantity"]["label"] == "委托数量"
+    assert "股数" in params_by_name["quantity"]["description"]
+    assert params_by_name["stock_code"]["label"] == "证券代码"
+
+    # Generic workflow: schema label/description takes precedence, ad-hoc var gets step-context remark
+    custom_wf = cp.create_workflow(
+        "custom-param-hints",
+        name="Custom Param Hints Demo",
+        parameters={
+            "coupon_code": {
+                "label": "优惠券码",
+                "description": "结算页输入的活动兑换码",
+                "required": True,
+            }
+        },
+        steps=[
+            {
+                "action_type": "input_text",
+                "label": "输入优惠券",
+                "text": "{{coupon_code}}",
+                "pre_state": {},
+            },
+            {
+                "action_type": "input_text",
+                "label": "输入收件人手机号",
+                "text": "{{receiver_phone}}",
+                "pre_state": {},
+            },
+        ],
+    )
+    custom_params = {p["name"]: p for p in custom_wf["trial_spec"]["parameters"]}
+    assert custom_params["coupon_code"]["label"] == "优惠券码"
+    assert custom_params["coupon_code"]["description"] == "结算页输入的活动兑换码"
+    assert custom_params["receiver_phone"]["label"] == ""
+    assert "步骤 #2" in custom_params["receiver_phone"]["description"]
+    assert "输入收件人手机号" in custom_params["receiver_phone"]["description"]
+
+    # 2) Read-only broker workflow (like broker-morning-verify)
+    verify_wf = cp.create_workflow(
+        "broker-stage-verify",
+        name="Staged Verify Demo",
+        capabilities=["broker_inspection"],
+        steps=[
+            {
+                "action_type": "ensure_broker_session",
+                "broker_name": "{{broker_name}}",
+                "secret_id": "{{password_secret_id}}",
+                "pre_state": {},
+            },
+            {
+                "action_type": "verify_order_status",
+                "phase": "cancelled",
+                "status_texts": "{{cancelled_statuses}}",
+                "target_texts": "{{target_texts}}",
+                "pre_state": {},
+            },
+        ],
+    )
+    assert verify_wf["trial_spec"]["profile_source"] == "broker_profiles"
+
+    recorded_calls: list[dict] = []
+
+    async def fake_run(wf_id, **kwargs):
+        from mobilerun.macro.contracts import RunResult
+
+        recorded_calls.append({"wf_id": wf_id, **kwargs})
+        return RunResult(status="MACRO_SUCCESS", steps_completed=1, total_steps=1)
+
+    cp.registry.run = AsyncMock(side_effect=fake_run)
+
+    with TestClient(app) as client:
+        # /api/trial-profiles exposes safe fields and never leaks secret values
+        prof_resp = client.get("/api/trial-profiles")
+        assert prof_resp.status_code == 200
+        brokers = prof_resp.json()["sources"]["broker_profiles"]
+        assert len(brokers) == 1
+        assert brokers[0]["id"] == "broker_a"
+        assert brokers[0]["label"] == "AlphaBroker"
+        assert "password_secret_id" not in brokers[0]["params"]
+        assert "secret_ref_alpha_only_on_server" not in prof_resp.text
+        assert "password_secret_id" in brokers[0]["provided_keys"]
+
+        # Rejects when required template params are missing
+        r_missing = client.post(
+            "/api/workflows/broker-stage-place/versions/1/trial",
+            json={
+                "device": "dev-trial-1",
+                "revision": place_wf["revision"],
+            },
+        )
+        assert r_missing.status_code == 400
+        assert r_missing.json()["error"] == "PARAMS_REQUIRED"
+
+        # Launches directly with profile + optional param override (no second confirmation needed)
+        r_place = client.post(
+            "/api/workflows/broker-stage-place/versions/1/trial",
+            json={
+                "device": "dev-trial-1",
+                "revision": place_wf["revision"],
+                "profile_source": "broker_profiles",
+                "profile_id": "broker_a",
+                "params": {"stock_code": "510300", "password_secret_id": ""},
+            },
+        )
+        assert r_place.status_code == 202
+        t_place = r_place.json()
+        assert t_place["profile_id"] == "broker_a"
+        assert t_place["profile_label"] == "AlphaBroker (broker_a)"
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if client.get(f"/api/trials/{t_place['trial_id']}").json()["status"] != "RUNNING":
+                break
+            time.sleep(0.02)
+
+        assert len(recorded_calls) == 1
+        call_place = recorded_calls[0]
+        assert call_place["params"]["broker_name"] == "AlphaBroker"
+        assert call_place["params"]["password_secret_id"] == "secret_ref_alpha_only_on_server"
+        assert call_place["params"]["stock_code"] == "510300"
+
+        # Verify stage also runs directly with profile_id
+        r_verify = client.post(
+            "/api/workflows/broker-stage-verify/versions/1/trial",
+            json={
+                "device": "dev-trial-1",
+                "revision": verify_wf["revision"],
+                "profile_id": "broker_a",
+            },
+        )
+        assert r_verify.status_code == 202
+        t_verify = r_verify.json()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if client.get(f"/api/trials/{t_verify['trial_id']}").json()["status"] != "RUNNING":
+                break
+            time.sleep(0.02)
+
+        assert len(recorded_calls) == 2
+        assert recorded_calls[1]["wf_id"] == "broker-stage-verify"
+        assert recorded_calls[1]["params"]["cancelled_statuses"] == "全部撤单"
+
