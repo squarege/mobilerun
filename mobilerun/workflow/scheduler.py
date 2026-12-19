@@ -170,6 +170,28 @@ def next_scheduled_day(schedule: dict[str, Any], from_day: date, *, max_days: in
     return None
 
 
+def next_pending_day(
+    schedule: dict[str, Any],
+    from_day: date,
+    completed_slots: Optional[dict[str, Any]] = None,
+    *,
+    max_days: int = 366,
+) -> Optional[str]:
+    """Next day the schedule will actually run, skipping today when today is already done.
+
+    next_scheduled_day() includes from_day itself, so once today's run has completed it
+    still reports today. This helper uses the terminal slot (verify for the staged broker
+    inspection, workflow otherwise) to tell whether today still has a pending run.
+    """
+    day_iso = from_day.isoformat()
+    kind = schedule.get("kind")
+    terminal = f"{day_iso}:verify" if kind == "staged_broker_inspection" else f"{day_iso}:workflow"
+    ok, _ = is_calendar_match(from_day, schedule)
+    if ok and terminal not in (completed_slots or {}):
+        return day_iso
+    return next_scheduled_day(schedule, from_day + timedelta(days=1), max_days=max_days)
+
+
 def default_schedules_config() -> dict[str, Any]:
     return {
         "timezone": DEFAULT_TIMEZONE,
@@ -180,6 +202,7 @@ def default_schedules_config() -> dict[str, Any]:
             "summary_groups": [],
             "alert_groups": [],
             "users": [],
+            "proxy": "",
         },
         "schedules": [],
     }
@@ -221,6 +244,10 @@ def validate_schedules_config(raw: Any) -> dict[str, Any]:
             str(g).strip() for g in (raw_notifier.get("alert_groups") or []) if str(g).strip()
         ],
         "users": [str(u).strip() for u in (raw_notifier.get("users") or []) if str(u).strip()],
+        "alert_users": [
+            str(u).strip() for u in (raw_notifier.get("alert_users") or []) if str(u).strip()
+        ],
+        "proxy": str(raw_notifier.get("proxy") or "").strip(),
     }
 
     raw_schedules = raw.get("schedules")
@@ -605,8 +632,13 @@ class ExternalNotifier:
         self.enabled = bool(config.get("enabled", False))
         self.module_path = str(config.get("module_path") or "").strip()
         self.summary_groups = list(config.get("summary_groups") or [])
-        self.alert_groups = list(config.get("alert_groups") or []) or list(self.summary_groups)
+        # alert routing is independent of summary routing: alerts go to
+        # alert_groups/alert_users only (no fallback to summary_groups), so
+        # exception alerts can target a person without hitting the summary group.
+        self.alert_groups = list(config.get("alert_groups") or [])
         self.users = list(config.get("users") or [])
+        self.alert_users = list(config.get("alert_users") or [])
+        self.proxy = str(config.get("proxy") or "").strip() or os.environ.get("MOBILERUN_PUSH_PROXY", "")
         self._cached_module: Any = None
         self._cached_mtime: Optional[int] = None
 
@@ -623,6 +655,10 @@ class ExternalNotifier:
         if spec is None or spec.loader is None:
             raise RuntimeError(f"unable to load notifier module: {path}")
         module = importlib.util.module_from_spec(spec)
+        if self.proxy:
+            # The push module reads MOBILERUN_PUSH_PROXY at import time to
+            # CONNECT-tunnel its http:// targets through the sandbox proxy.
+            os.environ["MOBILERUN_PUSH_PROXY"] = self.proxy
         spec.loader.exec_module(module)
         self._cached_module = module
         self._cached_mtime = mtime
@@ -654,8 +690,12 @@ class ExternalNotifier:
         alert: bool = False,
         preview_dir: Optional[Path] = None,
     ) -> dict[str, Any]:
-        groups = self.alert_groups if alert else self.summary_groups
-        users = self.users
+        if alert:
+            groups = self.alert_groups
+            users = self.alert_users
+        else:
+            groups = self.summary_groups
+            users = self.users
         record: dict[str, Any] = {
             "ts": time.time(),
             "alert": alert,
@@ -1835,7 +1875,11 @@ class ScheduleRunner:
             summary_msg += "\n" + "\n".join(abnormal_lines)
 
         await notifier.send(
-            message=summary_msg,
+            # Normal (SUCCESS) runs push the summary image only — the image
+            # already carries the counts/table/notes, so the text summary is
+            # redundant. Abnormal runs still send the text alert so failures/
+            # 未知 outcomes are not missed.
+            message="" if stage_status == "SUCCESS" else summary_msg,
             image_path=report_png if report_png.exists() else None,
             alert=(stage_status != "SUCCESS"),
             preview_dir=self._preview_dir(sid, day_iso),

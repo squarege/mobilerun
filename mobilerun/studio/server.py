@@ -54,6 +54,7 @@ from mobilerun.workflow.scheduler import (
     list_safe_broker_profiles,
     load_broker_profiles,
     load_schedules_config,
+    next_pending_day,
     next_scheduled_day,
     save_schedules_config,
 )
@@ -898,7 +899,7 @@ def create_studio_app(
             st = schedule_store.get_schedule_state(sid)
             states[sid] = {
                 **st,
-                "next_day": next_scheduled_day(sched, today),
+                "next_day": next_pending_day(sched, today, st.get("completed_slots")),
             }
             recent = schedule_store.list_batches(sid, limit=1)
             latest_batches[sid] = recent[0] if recent else None

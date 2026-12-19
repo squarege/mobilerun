@@ -486,10 +486,16 @@ def _latest_finished_at(rows: list[dict[str, Any]]) -> float | None:
     return max(stamps) if stamps else None
 
 
-def generate_audit_report(rows: list[dict[str, Any]], output: str | Path) -> Path:
+def generate_audit_report(
+    rows: list[dict[str, Any]],
+    output: str | Path,
+    *,
+    completed_at: float | None = None,
+) -> Path:
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    completed_at = _latest_finished_at(rows)
+    if completed_at is None:
+        completed_at = _latest_finished_at(rows)
     from mobilerun.workflow.audit_image import _completion_text
 
     completed_line = _completion_text(completed_at)
