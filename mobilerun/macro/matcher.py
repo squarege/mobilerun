@@ -32,36 +32,24 @@ def compare_states(
                 f"{field} mismatch: expected {saved_value!r}, observed {current_value!r}",
             )
 
-    saved_keys = _node_key_set(saved_state)
-    current_keys = _node_key_set(current_state)
-    if not saved_keys and not current_keys and not saved_phone and not current_phone:
+    saved_nodes = [n for n in (saved_state.get("nodes") or []) if _specified_fields(n)]
+    current_nodes = current_state.get("nodes") or []
+    if not saved_nodes and not saved_phone and not current_phone:
         return StateMatchResult(False, 0.0, "state contains no matchable evidence")
 
-    if not saved_keys and not saved_state.get("nodes"):
+    if saved_nodes:
+        # The node list is a PRESENCE requirement: the step may proceed once every
+        # node the author specified (by the fields they supplied) is present. We
+        # deliberately do NOT score whole-screen similarity, so a different overall
+        # layout (e.g. an account with no holdings, or optional extra fields) does
+        # not fail the gate just because the page tree differs.
+        node_score = _presence_score(saved_nodes, current_nodes)
+    else:
         # A phone-only guard intentionally checks the app context while
         # allowing the page's volatile accessibility tree to vary.
         node_score = 1.0
-    elif saved_keys or current_keys:
-        intersection = len(saved_keys & current_keys)
-        union = len(saved_keys | current_keys)
-        node_score = intersection / union if union else 1.0
-    else:
-        node_score = 1.0
-
-    stable_saved = _stable_resource_ids(saved_state)
-    stable_current = _stable_resource_ids(current_state)
-    stable_score = 0.0
-    if len(stable_saved) >= 2:
-        stable_score = len(stable_saved & stable_current) / len(stable_saved)
 
     phone_score = _phone_score(saved_state, current_state)
-    # Large screens often contain volatile feed/card subtrees. If most stable
-    # resource IDs still agree, tolerate those missing dynamic children while
-    # keeping the stricter full-node score for small/sparse states.
-    if len(stable_saved) >= 10 and stable_score >= 0.75:
-        node_score = max(node_score, threshold)
-    else:
-        node_score = max(node_score, stable_score)
     score = round((node_score * 0.85) + (phone_score * 0.15), 4)
 
     if score >= threshold:
@@ -72,6 +60,46 @@ def compare_states(
         score,
         f"state similarity {score:.2f} below threshold {threshold:.2f}",
     )
+
+
+_MATCH_FIELDS = (
+    "resource_id",
+    "class",
+    "text",
+    "content_description",
+    "clickable",
+    "enabled",
+    "focused",
+)
+
+
+def _specified_fields(node: Dict[str, Any]) -> bool:
+    """True if the node specifies at least one matchable field."""
+    return any(
+        node.get(k) is not None and node.get(k) != "" for k in _MATCH_FIELDS
+    )
+
+
+def _presence_score(saved_nodes: list[Dict[str, Any]], current_nodes: list[Dict[str, Any]]) -> float:
+    """Fraction of the author-specified nodes that are present in *current_nodes*."""
+    if not saved_nodes:
+        return 1.0
+    if not current_nodes:
+        return 0.0
+    matched = sum(1 for sn in saved_nodes if _node_satisfied(sn, current_nodes))
+    return matched / len(saved_nodes)
+
+
+def _node_satisfied(saved_node: Dict[str, Any], current_nodes: list[Dict[str, Any]]) -> bool:
+    """True if any current node agrees on every field this saved node specifies."""
+    for current_node in current_nodes:
+        if all(
+            current_node.get(k) == saved_node.get(k)
+            for k in _MATCH_FIELDS
+            if saved_node.get(k) is not None and saved_node.get(k) != ""
+        ):
+            return True
+    return False
 
 
 def _node_key_set(state: Dict[str, Any]) -> set[Tuple[Any, ...]]:

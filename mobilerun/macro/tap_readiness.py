@@ -8,8 +8,19 @@ from mobilerun.macro.state import clickable_selector_target, normalize_ui_state
 
 _POLL_INTERVAL = 0.25
 
+# A single transient Portal snapshot stall (e.g. right after a cold app launch)
+# can fail the whole readiness window even though the selector is present. Retry
+# a bounded number of times so a momentary RPC hang does not hard-block a guarded
+# tap (which is deliberately excluded from coordinate-based AI recovery).
+_MAX_READINESS_RETRIES = 2
+_READINESS_RETRY_BACKOFF_S = 2.0
+_TRANSIENT_OBSERVATION_MARKERS = (
+    "Portal observation failed",
+    "Portal returned a degraded observation",
+)
 
-async def wait_for_tap_target(driver, action, policy, state_threshold):
+
+async def wait_for_tap_target(driver, action, policy, state_threshold, _attempt=0):
     try:
         timeout = float(action.get("target_ready_seconds", policy.timeout))
     except (TypeError, ValueError):
@@ -46,4 +57,16 @@ async def wait_for_tap_target(driver, action, policy, state_threshold):
                     if bounds and loop.time() < deadline:
                         return (bounds["center_x"], bounds["center_y"]), ""
         await asyncio.sleep(max(0.0, min(deadline - loop.time(), _POLL_INTERVAL)))
+
+    if (
+        _attempt < _MAX_READINESS_RETRIES
+        and reason
+        and any(marker in reason for marker in _TRANSIENT_OBSERVATION_MARKERS)
+    ):
+        # The selector is likely present; Portal's snapshot RPC momentarily hung.
+        # Give it a fresh window instead of hard-blocking the guarded tap.
+        await asyncio.sleep(_READINESS_RETRY_BACKOFF_S)
+        return await wait_for_tap_target(
+            driver, action, policy, state_threshold, _attempt=_attempt + 1
+        )
     return None, reason or "readiness timeout expired"
