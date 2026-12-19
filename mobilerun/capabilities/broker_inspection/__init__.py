@@ -36,6 +36,13 @@ ACTIONS = {
         high_risk=True,
         describe=_label,
     ),
+    "dismiss_new_share_popup": ActionSpec(
+        actions.dismiss_new_share_popup,
+        recovery_fields=None,
+        describe=lambda action: str(
+            action.get("label") or action.get("intent") or "关闭新股批量申购弹窗"
+        ),
+    ),
 }
 
 RECOVERY_RULES = recovery.RECOVERY_RULES

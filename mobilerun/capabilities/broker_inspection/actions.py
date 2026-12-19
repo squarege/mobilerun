@@ -502,7 +502,16 @@ def _bounds_top(bounds: Any) -> Optional[int]:
         return None
 
 
-def active_cancel_target(state: Dict[str, Any], action: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _active_cancel_candidates(state: Dict[str, Any], action: Dict[str, Any]) -> tuple[list, bool]:
+    """Return (candidates, page_ok) for the active (cancellable) order section.
+
+    ``candidates`` is the list of cancel-button nodes in the active section
+    (the region above the history boundary). ``page_ok`` is True when the snapshot
+    looks like the order-list/cancel page (the ``content_top_selector`` header is
+    present), which lets an EMPTY candidate list mean "already cancelled" instead
+    of "wrong screen". The two are decided independently so the caller can tell
+    "nothing to cancel" (0 candidates on a list page) from "not on the list page".
+    """
     nodes = state.get("nodes", [])
     history_text = str(action.get("history_header_text") or "其他")
     history_nodes = [node for node in nodes if str(node.get("text") or "") == history_text]
@@ -510,18 +519,19 @@ def active_cancel_target(state: Dict[str, Any], action: Dict[str, Any]) -> Optio
     if len(history_nodes) == 1:
         history_top = _bounds_top(history_nodes[0].get("bounds"))
     elif not action.get("allow_missing_history_boundary", False):
-        return None
+        return [], False
     top_selector = action.get("content_top_selector") or {"text": "状态"}
     top_nodes = [
         node for node in nodes if all(node.get(key) == value for key, value in top_selector.items())
     ]
+    page_ok = len(top_nodes) >= 1
     if len(top_nodes) != 1:
-        return None
+        return [], page_ok
     top_header = top_nodes[0].get("bounds") or {}
     try:
         content_top = int(top_header["bottom"])
     except (KeyError, TypeError, ValueError):
-        return None
+        return [], page_ok
     raw_allowed = action.get("allowed_cancel_texts")
     if isinstance(raw_allowed, str):
         raw_allowed = raw_allowed.split("|")
@@ -542,6 +552,11 @@ def active_cancel_target(state: Dict[str, Any], action: Dict[str, Any]) -> Optio
         if history_top is not None and top >= history_top:
             continue
         candidates.append(node)
+    return candidates, page_ok
+
+
+def active_cancel_target(state: Dict[str, Any], action: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    candidates, _ = _active_cancel_candidates(state, action)
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -798,29 +813,89 @@ async def verify_order_status(player, driver, action, current_state):
     return verified
 
 
+_NEW_SHARE_POPUP_TITLE = "新股批量申购"
+_NEW_SHARE_SUBSCRIBE_BTN = "批量申购"
+_NEW_SHARE_VIEW_BTN = "查看当日新股"
+# ⊗ 关闭钮位于弹窗卡片右上角，原图坐标系(1080x2400)。仅在确认弹窗在屏时才点击，
+# 永不触碰中间的「批量申购」动作按钮。
+_NEW_SHARE_CLOSE_TAP = (940, 715)
+
+
+def _nodes_with_text(state: Dict[str, Any], text: str) -> list[Dict[str, Any]]:
+    return [n for n in state.get("nodes", []) if str(n.get("text") or "").strip() == text]
+
+
+async def dismiss_new_share_popup(player, driver, action, current_state):
+    # 交易 App 冷启时会在首页弹「新股批量申购」卡片，把下方活动节点盖住，导致
+    # 后续带守卫的 tap 交易 匹配到 0 节点而 BLOCKED。此动作仅在确认弹窗在屏时
+    # 点卡片右上角 ⊗ 关闭，其余任何屏幕静默返回 True（幂等 no-op），因此可安全
+    # 紧跟在 start_app 之后，不影响无弹窗的常规启动。
+    state = current_state or await player.get_current_state_snapshot()
+    nodes = state.get("nodes", [])
+    title = [n for n in nodes if str(n.get("text") or "").strip() == _NEW_SHARE_POPUP_TITLE]
+    has_subscribe = any(str(n.get("text") or "").strip() == _NEW_SHARE_SUBSCRIBE_BTN for n in nodes)
+    has_view = any(str(n.get("text") or "").strip() == _NEW_SHARE_VIEW_BTN for n in nodes)
+    if not title or not has_subscribe or not has_view:
+        player.journal.append("dismiss_new_share_popup", label=action.get("label"), found=False)
+        return True
+    x, y = _NEW_SHARE_CLOSE_TAP
+    result = await driver.tap(int(x), int(y))
+    if result is False:
+        return False
+    await asyncio.sleep(float(action.get("settle_seconds", 0.5)))
+    player.journal.append(
+        "dismiss_new_share_popup",
+        label=action.get("label"),
+        found=True,
+        tap={"x": int(x), "y": int(y)},
+    )
+    return True
+
+
 async def cancel_active_order(player, driver, action, current_state):
     # Only cancel in the active section. A history header bounds the
     # search; multiple or zero current orders are refused rather
     # than guessed from lookalike history controls.
+    #
+    # Idempotency: with already_cancelled_is_success, an EMPTY active
+    # section on a recognizable order-list page is treated as success
+    # ("already cancelled / nothing to cancel") so a re-run over an
+    # already-cancelled order does not explode. Ambiguity (>1 candidate)
+    # and "not on the list page" still raise; only a genuinely empty
+    # active section on the cancel page short-circuits.
     state = current_state or await player.get_current_state_snapshot()
-    target = active_cancel_target(state, action)
-    if target is None:
+    candidates, page_ok = _active_cancel_candidates(state, action)
+    if len(candidates) == 1:
+        target = candidates[0]
+        bounds = target["bounds"]
+        player.journal.append(
+            "cancel_target",
+            label=action.get("label", "active order"),
+            found=True,
+            text=target.get("text"),
+            bounds=bounds,
+        )
+        result = await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
+        if result is False:
+            return False
+        await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
+        return True
+    if (
+        not candidates
+        and page_ok
+        and bool(action.get("already_cancelled_is_success", False))
+    ):
         player.journal.append(
             "cancel_target",
             label=action.get("label", "active order"),
             found=False,
+            already_cancelled=True,
+            page="order_list",
         )
-        raise ValueError("active order was not uniquely identifiable")
-    bounds = target["bounds"]
+        return True
     player.journal.append(
         "cancel_target",
         label=action.get("label", "active order"),
-        found=True,
-        text=target.get("text"),
-        bounds=bounds,
+        found=False,
     )
-    result = await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
-    if result is False:
-        return False
-    await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
-    return True
+    raise ValueError("active order was not uniquely identifiable")
