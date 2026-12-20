@@ -4,7 +4,7 @@ import type {
   WorkflowDetail,
   WorkflowTrialSpec,
 } from "../types";
-import { Dialog, Icon } from "./ui";
+import { Dialog, Disclosure, Field, Icon } from "./ui";
 
 export interface TrialLaunchOptions {
   profile_source?: string | null;
@@ -122,7 +122,6 @@ export const TrialDialog: React.FC<TrialDialogProps> = ({
     }
     return initial;
   });
-  const [showAdvancedParams, setShowAdvancedParams] = useState<boolean>(!profileSource);
 
   useEffect(() => {
     if (!profileSource || !availableProfiles.length) return;
@@ -158,13 +157,6 @@ export const TrialDialog: React.FC<TrialDialogProps> = ({
       .map((param) => (param.label ? `${param.label} (${param.name})` : param.name));
   }, [spec.parameters, paramValues, profileProvidedKeys]);
 
-  const shouldShowParamInputs =
-    spec.parameters.length > 0 &&
-    (showAdvancedParams ||
-      !profileSource ||
-      availableProfiles.length === 0 ||
-      (Boolean(selectedProfile) && missingRequired.length > 0));
-
   const canSubmit = !busy && missingRequired.length === 0;
 
   const sourceMeta = (profileSource && PROFILE_SOURCE_META[profileSource]) || {
@@ -193,12 +185,47 @@ export const TrialDialog: React.FC<TrialDialogProps> = ({
     });
   };
 
+  const paramInputs = spec.parameters.map((param) => {
+    const provided = profileProvidedKeys.has(param.name);
+    const preview = selectedProfile?.params[param.name];
+    const label = param.label?.trim() || param.name;
+    const id = `trial-param-${param.name}`;
+    return (
+      <Field
+        key={param.name}
+        htmlFor={id}
+        label={
+          <span title={param.name}>
+            {label}
+            {param.required && !provided && !param.default && <span className="fld-required">必填</span>}
+          </span>
+        }
+        hint={param.description?.trim()}
+      >
+        {param.sensitive && provided ? (
+          <p className="muted-text">由服务端从本机凭证库读取，不在这里显示</p>
+        ) : (
+          <input
+            id={id}
+            type="text"
+            className="inp"
+            value={paramValues[param.name] ?? ""}
+            placeholder={
+              preview ? `档案值：${preview}` : param.default ? `默认：${param.default}` : param.sensitive ? "凭证引用 ID" : undefined
+            }
+            onChange={(e) => setParamValues((prev) => ({ ...prev, [param.name]: e.target.value }))}
+          />
+        )}
+      </Field>
+    );
+  });
+
   return (
     <Dialog
       title="试跑参数"
       description={
         <>
-          {workflow.name} · v{workflow.version} · <span className="mono">{device}</span>
+          {workflow.name} · v{workflow.version} · {device}
         </>
       }
       width={500}
@@ -214,131 +241,54 @@ export const TrialDialog: React.FC<TrialDialogProps> = ({
             disabled={!canSubmit}
             onClick={handleSubmit}
           >
-            <Icon name="play" size={13} /> 开始试跑
+            开始试跑
           </button>
         </>
       }
     >
       {profileSource && (
-        <div className="trial-section">
-          <div className="trial-section-head">
-            <label className="fld-label" htmlFor="trial-profile-select">
-              {sourceMeta.label}
-            </label>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={profilesLoading}
-              onClick={onRefreshProfiles}
+        <Field
+          label={sourceMeta.label}
+          htmlFor="trial-profile-select"
+          hint={!availableProfiles.length ? (profilesLoading ? "正在加载配置档案…" : sourceMeta.emptyHint) : undefined}
+        >
+          <div className="inline-row">
+            <select
+              id="trial-profile-select"
+              className="inp"
+              value={profileId}
+              disabled={!availableProfiles.length}
+              onChange={(e) => handleProfileChange(e.target.value)}
             >
-              <Icon name="refresh" size={12} /> {profilesLoading ? "刷新中…" : "刷新"}
+              <option value="">选择{sourceMeta.label}</option>
+              {availableProfiles.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label}{item.detail ? ` · ${item.detail}` : ""}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="icon-btn" aria-label="刷新档案" title="刷新档案" disabled={profilesLoading} onClick={onRefreshProfiles}>
+              <Icon name="refresh" size={15} />
             </button>
           </div>
-          {availableProfiles.length > 0 ? (
-            <>
-              <select
-                id="trial-profile-select"
-                className="inp"
-                value={profileId}
-                onChange={(e) => handleProfileChange(e.target.value)}
-              >
-                <option value="">请选择{sourceMeta.label}…</option>
-                {availableProfiles.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.label} ({item.id}){item.detail ? ` · ${item.detail}` : ""}
-                  </option>
-                ))}
-              </select>
-              {selectedProfile && spec.parameters.length > 0 && (
-                <div className="trial-profile-summary">
-                  <span>已自动关联 {spec.parameters.length} 项参数</span>
-                  <button
-                    type="button"
-                    className="trial-link-btn"
-                    onClick={() => setShowAdvancedParams((v) => !v)}
-                  >
-                    {showAdvancedParams ? "收起参数覆盖" : "临时覆盖参数"}
-                  </button>
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="fld-hint">
-              {profilesLoading ? "正在加载配置档案…" : sourceMeta.emptyHint}
-            </div>
-          )}
-        </div>
+        </Field>
       )}
 
-      {shouldShowParamInputs && (
-        <div className="trial-section trial-params-box">
-          <div className="trial-section-head">
-            <span className="fld-label">
-              {profileSource && selectedProfile ? "临时覆盖参数（留空用档案值）" : "运行参数"}
-            </span>
-            <span className="muted" style={{ fontSize: 11.5 }}>
-              共 {spec.parameters.length} 项
-            </span>
-          </div>
-          <div className="trial-param-grid">
-            {spec.parameters.map((param) => {
-              const providedByProfile = profileProvidedKeys.has(param.name);
-              const profilePreview = selectedProfile?.params[param.name];
-              const displayLabel = param.label?.trim() || "";
-              const displayDesc = param.description?.trim() || "";
-              return (
-                <div key={param.name} className="trial-param-row">
-                  <label className="trial-param-label" htmlFor={`trial-param-${param.name}`}>
-                    {displayLabel ? (
-                      <>
-                        <span className="trial-param-title">{displayLabel}</span>
-                        <code className="trial-param-key">{param.name}</code>
-                      </>
-                    ) : (
-                      <span className="mono trial-param-title">{param.name}</span>
-                    )}
-                    {param.required && !providedByProfile && !param.default && (
-                      <span className="trial-req">*</span>
-                    )}
-                  </label>
-                  {displayDesc && <div className="trial-param-desc">{displayDesc}</div>}
-                  {param.sensitive && providedByProfile ? (
-                    <div className="trial-secret-pill">
-                      <Icon name="shield" size={12} /> 服务端安全注入
-                    </div>
-                  ) : (
-                    <input
-                      id={`trial-param-${param.name}`}
-                      type="text"
-                      className="inp mono"
-                      value={paramValues[param.name] ?? ""}
-                      placeholder={
-                        profilePreview
-                          ? `档案默认：${profilePreview}`
-                          : param.default
-                            ? `默认：${param.default}`
-                            : param.sensitive
-                              ? "输入凭证引用 ID"
-                              : `填写${displayLabel || param.name}`
-                      }
-                      onChange={(e) =>
-                        setParamValues((prev) => ({ ...prev, [param.name]: e.target.value }))
-                      }
-                    />
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
+      {spec.parameters.length > 0 &&
+        (!profileSource || !availableProfiles.length ? (
+          paramInputs
+        ) : selectedProfile ? (
+          <Disclosure label="临时覆盖参数" open={missingRequired.length > 0}>
+            {paramInputs}
+          </Disclosure>
+        ) : null)}
 
       {missingRequired.length > 0 && (
-        <div className="trial-missing-hint">
+        <p className="muted-text">
           {profileSource && !selectedProfile && availableProfiles.length > 0
             ? `请先选择${sourceMeta.label}`
             : `尚缺必填参数：${missingRequired.join("、")}`}
-        </div>
+        </p>
       )}
     </Dialog>
   );

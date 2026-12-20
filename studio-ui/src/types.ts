@@ -326,6 +326,8 @@ export interface ScheduleItem {
   };
   brokers?: string[];
   stages?: {
+    /** Optional pass that only signs brokers in before stage 1. */
+    login?: BrokerStagePlaceConfig;
     place: BrokerStagePlaceConfig;
     cancel: BrokerStageCancelConfig;
     verify: BrokerStageVerifyConfig;
@@ -362,6 +364,7 @@ export interface ScheduleRuntimeState {
 export interface ScheduleBatchBrokerRecord {
   broker_id: string;
   broker_name: string;
+  login?: { status: string; failure_reason?: string | null; run_id?: string | null } | null;
   place?: { status: string; placed?: boolean; failure_reason?: string | null; run_id?: string | null } | null;
   cancel?: { status: string; deferred?: boolean; failure_reason?: string | null; run_id?: string | null } | null;
   verify?: { status: string; failure_reason?: string | null; run_id?: string | null } | null;

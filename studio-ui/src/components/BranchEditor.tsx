@@ -1,20 +1,8 @@
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
+import { selectorText, viewStep } from "../stepView";
 import type { StepCard } from "../types";
-
-const selectorFields = {
-  resource_id: "控件 ID",
-  text: "控件文本",
-  content_description: "控件描述",
-};
-type SelectorField = keyof typeof selectorFields;
-
-function readSelector(value: unknown): [SelectorField, string] {
-  const entry = Object.entries((value ?? {}) as Record<string, unknown>)[0];
-  if (entry && Object.prototype.hasOwnProperty.call(selectorFields, entry[0])) {
-    return [entry[0] as SelectorField, String(entry[1])];
-  }
-  return ["resource_id", ""];
-}
+import { SelectorInput } from "./fields";
+import { Dialog, Disclosure, Field } from "./ui";
 
 interface BranchEditorProps {
   steps: StepCard[];
@@ -26,84 +14,81 @@ interface BranchEditorProps {
   onCancel: () => void;
 }
 
+const trimmed = (selector: unknown) =>
+  Object.fromEntries(Object.entries((selector ?? {}) as Record<string, unknown>).map(([key, text]) => [key, String(text).trim()]));
+
 export function BranchEditor({ steps, startingIndex, action, packageName, busy, onSave, onCancel }: BranchEditorProps) {
+  const formId = useId();
   const condition = action?.condition as Record<string, unknown> | undefined;
   const nextBranch = steps.findIndex((step, index) => index >= startingIndex && step.node_kind === "branch");
   const following = steps.slice(startingIndex, nextBranch >= 0 ? nextBranch + 1 : undefined);
   const reference = (step: StepCard) => String(step.action.step_id || `idx_${step.index}`);
-  const labelOf = (step: StepCard) => `第 ${step.index + (action ? 1 : 2)} 步 · ${step.title}`;
+  const labelOf = (step: StepCard) => `第 ${step.index + (action ? 1 : 2)} 步 · ${viewStep(step).title}`;
   const joinChoices = following.slice(1);
   const firstJoin = joinChoices[0] ? reference(joinChoices[0]) : "";
   const [joinId, setJoinId] = useState(String(action?.join_step_id || firstJoin));
   const [elseId, setElseId] = useState(String(action?.else_step_id || firstJoin));
   const [pkg, setPkg] = useState(String(condition?.package || packageName));
-  const [anchorField, setAnchorField] = useState(() => readSelector(condition?.page_anchor)[0]);
-  const [anchor, setAnchor] = useState(() => readSelector(condition?.page_anchor)[1]);
-  const [targetField, setTargetField] = useState(() => readSelector(condition?.selector)[0]);
-  const [target, setTarget] = useState(() => readSelector(condition?.selector)[1]);
+  const [anchor, setAnchor] = useState<unknown>(condition?.page_anchor);
+  const [target, setTarget] = useState<unknown>(condition?.selector);
   const [saveFailed, setSaveFailed] = useState(false);
 
   const joinIndex = following.findIndex((step) => reference(step) === joinId);
   const elseChoices = joinIndex > 0 ? following.slice(0, joinIndex) : [];
   const selectedElse = elseChoices.some((step) => reference(step) === elseId) ? elseId : joinId;
+  const ready = joinIndex > 0 && pkg.trim() && selectorText(anchor).trim() && selectorText(target).trim();
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy || joinIndex < 1 || !pkg.trim() || !anchor.trim() || !target.trim()) return;
+    if (busy || !ready) return;
     setSaveFailed(false);
-    if (await onSave({
-      condition: { package: pkg.trim(), page_anchor: { [anchorField]: anchor.trim() }, selector: { [targetField]: target.trim() } },
+    const saved = await onSave({
+      condition: { package: pkg.trim(), page_anchor: trimmed(anchor), selector: trimmed(target) },
       else_step_id: selectedElse,
       join_step_id: joinId,
-    })) onCancel();
+    });
+    if (saved) onCancel();
     else setSaveFailed(true);
   };
 
   return (
-    <div className="overlay" onMouseDown={onCancel}>
-      <form className="dialog branch-editor" role="dialog" aria-modal="true" aria-label="配置条件分支" onMouseDown={(event) => event.stopPropagation()} onSubmit={submit}>
-        <h3>{action ? "配置条件分支" : "插入条件分支"}</h3>
-        <div className="fld">
-          <label htmlFor="branch-package">目标应用包名</label>
-          <input id="branch-package" value={pkg} onChange={(event) => setPkg(event.target.value)} required />
-        </div>
-        <div className="grid g2">
-          <div className="fld">
-            <label htmlFor="branch-anchor">页面锚点</label>
-            <select aria-label="锚点类型" value={anchorField} onChange={(event) => setAnchorField(event.target.value as SelectorField)}>
-              {Object.entries(selectorFields).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-            <input id="branch-anchor" value={anchor} onChange={(event) => setAnchor(event.target.value)} required />
-          </div>
-          <div className="fld">
-            <label htmlFor="branch-target">判断控件</label>
-            <select aria-label="判断控件类型" value={targetField} onChange={(event) => setTargetField(event.target.value as SelectorField)}>
-              {Object.entries(selectorFields).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-            <input id="branch-target" value={target} onChange={(event) => setTarget(event.target.value)} required />
-          </div>
-        </div>
-        <div className="fld">
-          <label htmlFor="branch-join">汇合后执行</label>
-          <select id="branch-join" value={joinId} onChange={(event) => setJoinId(event.target.value)} required>
-            {joinChoices.map((step) => <option key={reference(step)} value={reference(step)}>{labelOf(step)}</option>)}
-          </select>
-        </div>
-        <div className="fld">
-          <label htmlFor="branch-else">控件不存在时</label>
-          <select id="branch-else" value={selectedElse} onChange={(event) => setElseId(event.target.value)}>
-            <option value={joinId}>直接进入汇合步骤</option>
+    <Dialog
+      title={action ? "条件分支" : "插入条件分支"}
+      description="按控件是否出现，走「满足」或「否则」两条路径，之后汇合继续。"
+      width={480}
+      onClose={onCancel}
+      footer={
+        <>
+          <button type="button" className="btn btn-ghost" onClick={onCancel}>取消</button>
+          <button type="submit" form={formId} className="btn btn-primary" disabled={busy || !ready}>保存</button>
+        </>
+      }
+    >
+      <form id={formId} onSubmit={submit}>
+        <Field label="判断这个控件是否出现" htmlFor={`${formId}-target`}>
+          <SelectorInput id={`${formId}-target`} single label="判断控件" value={target} onChange={setTarget} />
+        </Field>
+        <Field label="所在页面的标志" hint="先看到这个控件，才判断条件；看不到就停下等待核对" htmlFor={`${formId}-anchor`}>
+          <SelectorInput id={`${formId}-anchor`} single label="页面标志" value={anchor} onChange={setAnchor} />
+        </Field>
+        <Field label="否则（控件未出现）从哪一步开始" htmlFor={`${formId}-else`}>
+          <select id={`${formId}-else`} className="inp" value={selectedElse} onChange={(event) => setElseId(event.target.value)}>
+            <option value={joinId}>不执行任何步骤，直接汇合</option>
             {elseChoices.map((step) => <option key={reference(step)} value={reference(step)}>{labelOf(step)}</option>)}
           </select>
-        </div>
-        <p className="branch-editor-hint">
-          控件存在时执行条件之后到「否则入口」之前的步骤。页面锚点缺失、控件重复或观测失败时停下等待核对。
-        </p>
+        </Field>
+        <Field label="两条路径在哪一步汇合" htmlFor={`${formId}-join`}>
+          <select id={`${formId}-join`} className="inp" value={joinId} onChange={(event) => setJoinId(event.target.value)}>
+            {joinChoices.map((step) => <option key={reference(step)} value={reference(step)}>{labelOf(step)}</option>)}
+          </select>
+        </Field>
+        <Disclosure label="高级设置" open={!pkg}>
+          <Field label="应用包名" htmlFor={`${formId}-package`}>
+            <input id={`${formId}-package`} className="inp" required value={pkg} onChange={(event) => setPkg(event.target.value)} />
+          </Field>
+        </Disclosure>
         {saveFailed && <p role="alert" className="callout danger">分支未保存。请检查草稿修订及分支起止步骤。</p>}
-        <div className="branch-editor-actions">
-          <button type="button" className="btn btn-ghost" onClick={onCancel}>取消</button>
-          <button type="submit" className="btn btn-primary" disabled={busy || !firstJoin}>保存分支</button>
-        </div>
       </form>
-    </div>
+    </Dialog>
   );
 }

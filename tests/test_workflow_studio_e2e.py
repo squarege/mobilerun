@@ -268,6 +268,7 @@ def test_studio_http_control_plane_agent_guardrails_publish_and_rollback_e2e(tmp
     home = client.get("/?token=studio-secret-123", follow_redirects=True)
     assert home.status_code == 200
     assert "Mobilerun" in home.text
+    assert home.headers["cache-control"] == "no-cache"
 
     # 2. Create non-trading logistics workflow from built-in template
     created = client.post(
@@ -1151,3 +1152,17 @@ def test_studio_generic_trial_profiles_and_params(tmp_path):
         assert recorded_calls[1]["wf_id"] == "broker-stage-verify"
         assert recorded_calls[1]["params"]["cancelled_statuses"] == "全部撤单"
 
+
+
+def test_diff_lists_only_the_policy_values_that_changed(tmp_path):
+    client = TestClient(create_studio_app(tmp_path / "workflows", startup_token=""))
+    created = client.post("/api/workflows", json={"id": "demo", "template": "logistics_demo"}).json()
+    patched = client.post(
+        "/api/workflows/demo/versions/1/patch",
+        json={
+            "revision": created["revision"],
+            "operations": [{"op": "update_metadata", "fields": {"policy": {"delay_between_actions": 0.5}}}],
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["diff"]["summary_lines"] == ["执行策略：delay_between_actions None → 0.5"]

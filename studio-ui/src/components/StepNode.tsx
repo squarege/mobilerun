@@ -1,12 +1,16 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { Handle, Position, type NodeProps, type Node } from "@xyflow/react";
+import { BYPASS_OFFSET, STEP_HEIGHT, STEP_WIDTH } from "../flowLayout";
+import { RISK_NOTE, retryRule, skipRule, viewStep } from "../stepView";
 import type { RunStepEvidence, StepCard } from "../types";
+import { Icon } from "./ui";
 
 export interface StepNodeData extends Record<string, unknown> {
   step: StepCard;
   selected: boolean;
   previewHit: boolean;
-  isJoin?: boolean;
+  unsaved: boolean;
+  side: "left" | "right";
   diffState?: "added" | "modified" | "unchanged";
   mode: "edit" | "run";
   runEvidence?: RunStepEvidence;
@@ -23,82 +27,115 @@ export const KIND_LABELS: Record<string, string> = {
   branch: "分支",
 };
 
-type Badge = { tone: "ok" | "warn" | "danger" | "info" | "muted" | "preview"; text: string };
+const LINE_X = STEP_WIDTH / 2 + BYPASS_OFFSET;
+const NOTE_MAX = 140;
 
-function badgeFor(data: StepNodeData): { badge: Badge | null; runCls: string } {
-  const { mode, runEvidence: ev, previewHit, diffState } = data;
-  if (mode === "run" && ev) {
-    if (ev.recovered && ev.status === "VERIFIED") return { badge: { tone: "info", text: "恢复后通过" }, runCls: "run-ok" };
-    if (ev.status === "SKIPPED") return { badge: { tone: "muted", text: "未经过" }, runCls: "run-skipped" };
-    if (ev.branch_taken)
-      return {
-        badge: { tone: "info", text: ev.branch_taken === "then" ? "走「满足」" : "走「否则」" },
-        runCls: "run-ok",
-      };
-    if (ev.status === "VERIFIED") return { badge: { tone: "ok", text: "通过" }, runCls: "run-ok" };
-    if (ev.status === "UNKNOWN_OUTCOME" || ev.status === "BLOCKED")
-      return { badge: { tone: "danger", text: ev.failure_code || ev.status }, runCls: "run-blocked" };
-    if (ev.status === "FAILED") return { badge: { tone: "warn", text: ev.failure_code || "失败" }, runCls: "run-failed" };
-    return { badge: null, runCls: "" };
+const sideNote = (step: StepCard) => skipRule(step.action) ?? retryRule(step);
+
+/** Room the layout keeps beside a card for its skip or retry line and the words next to it. */
+export function noteWidth(step: StepCard): number {
+  const text = sideNote(step);
+  return text ? BYPASS_OFFSET - STEP_WIDTH / 2 + 10 + Math.min(NOTE_MAX, text.length * 12) : 0;
+}
+
+type Status = { tone: "ok" | "warn" | "danger" | "info" | "muted"; text: string; quiet?: boolean };
+
+function statusOf({ mode, runEvidence: ev, previewHit, diffState, unsaved }: StepNodeData): Status | null {
+  if (mode === "run") {
+    if (!ev) return null;
+    if (ev.status === "SKIPPED") return { tone: "muted", text: "未经过" };
+    if (ev.recovered && ev.status === "VERIFIED") return { tone: "info", text: "恢复后通过" };
+    if (ev.branch_taken) return { tone: "info", text: ev.branch_taken === "then" ? "走「满足」" : "走「否则」" };
+    if (ev.status === "VERIFIED") return { tone: "ok", text: "通过", quiet: true };
+    if (ev.status === "FAILED") return { tone: "warn", text: ev.failure_code || "失败" };
+    if (ev.status === "UNKNOWN_OUTCOME" || ev.status === "BLOCKED") return { tone: "danger", text: ev.failure_code || ev.status };
+    return null;
   }
-  if (previewHit) return { badge: { tone: "preview", text: "Agent 拟修改" }, runCls: "" };
-  if (diffState === "added") return { badge: { tone: "ok", text: "新增" }, runCls: "" };
-  if (diffState === "modified") return { badge: { tone: "warn", text: "已修改" }, runCls: "" };
-  return { badge: null, runCls: "" };
+  if (previewHit) return { tone: "info", text: "拟修改" };
+  if (unsaved) return { tone: "warn", text: "未保存" };
+  if (diffState === "added") return { tone: "ok", text: "新增" };
+  if (diffState === "modified") return { tone: "info", text: "已修改" };
+  return null;
 }
 
 export const StepNode: React.FC<NodeProps<StepFlowNode>> = ({ data }) => {
-  const { step, selected, previewHit, isJoin, diffState, mode, onSelect } = data;
-  const { badge, runCls } = badgeFor(data);
+  const { step, selected, previewHit, side, mode, runEvidence, onSelect } = data;
+  const ref = useRef<HTMLButtonElement | null>(null);
+  const status = statusOf(data);
+  const view = viewStep(step);
+  const risky = step.node_kind === "risk";
+  const detail = risky ? (view.detail ? `${view.detail} · 不可逆` : RISK_NOTE) : view.detail;
+  const skip = skipRule(step.action);
+  const note = skip ?? retryRule(step);
 
-  const meta =
-    step.node_kind === "assert" && step.expected_values.length > 0
-      ? `允许 ${step.expected_values.length} 项${step.max_refreshes != null ? ` · 刷新 ≤${step.max_refreshes}` : ""}`
-      : step.node_kind === "risk"
-        ? "不可逆 · 禁止自动重试"
-        : step.timeout_s != null
-          ? `超时 ${step.timeout_s}s`
-          : step.action_type;
+  // Arrow keys move the selection; keyboard focus follows when it is already on the canvas.
+  useEffect(() => {
+    if (selected && document.activeElement?.classList.contains("step")) ref.current?.focus({ preventScroll: true });
+  }, [selected]);
 
   const cls = [
     "step",
-    `kind-${step.node_kind}`,
+    risky && "is-risk",
     selected && "is-selected",
     previewHit && "is-preview",
-    diffState === "modified" && mode === "edit" && "is-modified",
-    diffState === "added" && mode === "edit" && "is-added",
-    runCls,
+    mode === "run" && status && `run-${status.tone}`,
+    mode === "run" && runEvidence?.status === "SKIPPED" && "is-skipped",
   ]
     .filter(Boolean)
     .join(" ");
 
   return (
-    <div
-      className={cls}
-      role="button"
-      tabIndex={-1}
-      aria-pressed={selected}
-      aria-label={`第 ${step.index + 1} 步 ${step.title}`}
-      onClick={() => onSelect(step.index)}
-    >
+    <>
       <Handle type="target" position={Position.Top} />
-      <div className="step-row1">
-        <span className="step-idx">{String(step.index + 1).padStart(2, "0")}</span>
-        <span className="step-title" title={step.title}>
-          {step.title}
+      <button
+        ref={ref}
+        type="button"
+        className={cls}
+        tabIndex={selected ? 0 : -1}
+        aria-pressed={selected}
+        aria-label={[`第 ${step.index + 1} 步`, KIND_LABELS[step.node_kind], view.title, detail, note, status?.text].filter(Boolean).join("，")}
+        onClick={() => onSelect(step.index)}
+      >
+        <span className="step-idx">{step.index + 1}</span>
+        <span className="step-icon">
+          <Icon name={view.icon} size={15} />
         </span>
-        {badge && <span className={`badge ${badge.tone}`}>{badge.text}</span>}
-      </div>
-      <div className="step-summary" title={step.summary}>
-        {step.summary}
-      </div>
-      <div className="step-meta">
-        <span className="step-kind">{KIND_LABELS[step.node_kind] ?? step.node_kind}</span>
-        {isJoin && <span className="step-join">汇合点</span>}
-        <span className="step-meta-text">{meta}</span>
-      </div>
+        <span className="step-text">
+          <span className="step-title" title={view.title}>{view.title}</span>
+          {detail && <span className="step-detail" title={detail}>{detail}</span>}
+        </span>
+        {status &&
+          (status.quiet ? (
+            <span className={`step-mark ${status.tone}`}>
+              <Icon name="check" size={14} />
+            </span>
+          ) : (
+            <span className={`badge ${status.tone}`}>{status.text}</span>
+          ))}
+      </button>
+      {note && (
+        <div className={`step-note ${side}`} aria-hidden="true">
+          <svg width={LINE_X + 2} height={STEP_HEIGHT}>
+            {skip ? (
+              <>
+                <path
+                  className="skip"
+                  d={`M${STEP_WIDTH / 2} -18H${LINE_X - 8}a8 8 0 0 1 8 8V${STEP_HEIGHT + 4}a8 8 0 0 1 -8 8H${STEP_WIDTH / 2 + 8}`}
+                />
+                <path className="head" d={`M${STEP_WIDTH / 2 + 2} ${STEP_HEIGHT + 12}l7 -4v8z`} />
+              </>
+            ) : (
+              <>
+                <path d={`M${STEP_WIDTH} 42H${LINE_X - 8}a8 8 0 0 0 8 -8V22a8 8 0 0 0 -8 -8H${STEP_WIDTH + 8}`} />
+                <path className="head" d={`M${STEP_WIDTH + 2} 14l7 -4v8z`} />
+              </>
+            )}
+          </svg>
+          <span style={{ maxWidth: NOTE_MAX }}>{note}</span>
+        </div>
+      )}
       <Handle type="source" position={Position.Bottom} />
-    </div>
+    </>
   );
 };
 
@@ -108,18 +145,41 @@ export interface AppendNodeData extends Record<string, unknown> {
 export type AppendFlowNode = Node<AppendNodeData, "appendNode">;
 
 export const AppendNode: React.FC<NodeProps<AppendFlowNode>> = ({ data }) => (
-  <div className="append-node">
+  <>
     <Handle type="target" position={Position.Top} />
     <button
       type="button"
-      className="nodrag nopan"
+      className="append-btn nodrag nopan"
       onClick={(event) => {
-        event.stopPropagation();
         const bounds = event.currentTarget.getBoundingClientRect();
         data.onAppend(bounds.left + bounds.width / 2, bounds.bottom);
       }}
     >
-      + 添加步骤
+      <Icon name="plus" size={14} /> 添加步骤
     </button>
-  </div>
+    <Handle type="source" position={Position.Bottom} />
+  </>
+);
+
+export interface LoopNodeData extends Record<string, unknown> {
+  title: string;
+  detail: string;
+  onOpen: () => void;
+}
+export type LoopFlowNode = Node<LoopNodeData, "loopNode">;
+
+/** Head of the per-broker loop that the scheduler runs around a whole workflow. */
+export const LoopNode: React.FC<NodeProps<LoopFlowNode>> = ({ data }) => (
+  <>
+    <Handle type="target" position={Position.Left} />
+    <button type="button" className="loop-head" title="打开定时计划" onClick={data.onOpen}>
+      <Icon name="repeat" size={15} />
+      <span className="step-text">
+        <span className="step-title">{data.title}</span>
+        <span className="step-detail" title={data.detail}>{data.detail}</span>
+      </span>
+      <Icon name="chevronRight" size={14} />
+    </button>
+    <Handle type="source" position={Position.Bottom} />
+  </>
 );

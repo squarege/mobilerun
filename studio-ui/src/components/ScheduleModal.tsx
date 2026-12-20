@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type {
   DeviceInfo,
   ScheduleItem,
@@ -6,10 +6,9 @@ import type {
   SchedulesPayload,
   WorkflowListItem,
 } from "../types";
-import { Dialog, Field, Icon, Segmented, StatusDot, Switch } from "./ui";
+import { Dialog, Disclosure, Field, Icon, Menu, Modal, Segmented, StatusDot, Switch } from "./ui";
 
 interface ScheduleModalProps {
-  open: boolean;
   payload: SchedulesPayload | null;
   loading: boolean;
   error: string | null;
@@ -18,7 +17,7 @@ interface ScheduleModalProps {
   saving: boolean;
   onClose: () => void;
   onRefresh: () => void;
-  onSave: (config: SchedulesConfig) => Promise<void>;
+  onSave: (config: SchedulesConfig) => Promise<boolean>;
   onResume: (scheduleId: string) => Promise<void>;
 }
 
@@ -32,6 +31,39 @@ const CALENDAR_OPTIONS: Array<{ value: ScheduleItem["calendar"]; label: string; 
 const DIVERGENCE_OPTIONS: Array<{ value: "recover" | "stop"; label: string; title: string }> = [
   { value: "recover", label: "尝试恢复", title: "recover：页面偏离预期时由恢复 Agent 尝试回到正轨" },
   { value: "stop", label: "立即停止", title: "stop：页面偏离预期时立刻停止，优先速度与安全" },
+];
+
+type StageKey = keyof NonNullable<ScheduleItem["stages"]>;
+
+const STAGES: Array<{ key: StageKey; title: string; short: string; times: Array<{ field: string; label: string; hint?: string }> }> = [
+  {
+    key: "login",
+    title: "预登录",
+    short: "登录",
+    times: [{ field: "time", label: "开始" }, { field: "cutoff", label: "截止", hint: "不晚于下单开始" }],
+  },
+  {
+    key: "place",
+    title: "盘前预埋下单",
+    short: "下单",
+    times: [{ field: "time", label: "开始" }, { field: "cutoff", label: "截止", hint: "到点未完成即放弃" }],
+  },
+  {
+    key: "cancel",
+    title: "极速撤单",
+    short: "撤单",
+    times: [
+      { field: "prewarm_time", label: "预热", hint: "提前进入撤单页" },
+      { field: "time", label: "开始" },
+      { field: "cutoff", label: "截止" },
+    ],
+  },
+  {
+    key: "verify",
+    title: "撤单终态与资金核对",
+    short: "核验",
+    times: [{ field: "time", label: "最晚开始" }],
+  },
 ];
 
 const NOTIFIER_KEY = "__notifier__";
@@ -141,25 +173,28 @@ function normTime(raw: string): string {
 
 /* 24-hour HH:MM:SS text field. Native <input type=time> follows the OS locale and shows AM/PM. */
 function TimeInput({
+  id,
   value,
   onChange,
   ariaLabel,
 }: {
+  id?: string;
   value: string;
   onChange: (v: string) => void;
   ariaLabel: string;
 }) {
   const [text, setText] = useState(value);
-  const focused = React.useRef(false);
+  const focused = useRef(false);
   useEffect(() => {
     if (!focused.current) setText(value);
   }, [value]);
   const invalid = !TIME_RE.test(normTime(text));
   return (
     <input
+      id={id}
       type="text"
       inputMode="numeric"
-      className={`inp mono time-inp${invalid ? " invalid" : ""}`}
+      className={`inp time-inp${invalid ? " invalid" : ""}`}
       aria-label={ariaLabel}
       aria-invalid={invalid}
       title={invalid ? "格式：HH:MM:SS（24 小时制）" : undefined}
@@ -176,6 +211,25 @@ function TimeInput({
         const n = normTime(text);
         if (TIME_RE.test(n)) setText(n);
       }}
+    />
+  );
+}
+
+function SecondsInput({ value, onChange, id }: { value: number; onChange: (v: number) => void; id?: string }) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText((prev) => (Number(prev) === value ? prev : String(value))), [value]);
+  return (
+    <input
+      id={id}
+      type="number"
+      className="inp"
+      min={1}
+      value={text}
+      onChange={(e) => {
+        setText(e.target.value);
+        if (Number(e.target.value) >= 1) onChange(Number(e.target.value));
+      }}
+      onBlur={() => setText(String(value))}
     />
   );
 }
@@ -206,9 +260,11 @@ function WorkflowSelect({
 }
 
 function DateList({
+  label,
   values,
   onChange,
 }: {
+  label: string;
   values: string[];
   onChange: (next: string[]) => void;
 }) {
@@ -224,7 +280,7 @@ function DateList({
       <div className="datelist-chips">
         {values.map((d) => (
           <span key={d} className="tag">
-            <span className="mono">{d}</span>
+            {d}
             <button type="button" aria-label={`移除 ${d}`} onClick={() => onChange(values.filter((v) => v !== d))}>
               <Icon name="x" size={12} />
             </button>
@@ -236,6 +292,7 @@ function DateList({
         <input
           type="date"
           className="inp"
+          aria-label={label}
           value={pending}
           onChange={(e) => setPending(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && add()}
@@ -271,7 +328,6 @@ function Section({
 /* ---------- Main ---------- */
 
 export const ScheduleModal: React.FC<ScheduleModalProps> = ({
-  open,
   payload,
   loading,
   error,
@@ -292,37 +348,35 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
     null
   );
 
+  // Follow the saved config, but never over edits that are still open here.
   useEffect(() => {
-    if (!open || !payload) return;
+    if (!payload || dirty) return;
     setDraft(structuredClone(payload.config));
-    setDirty(false);
     setSelectedId((prev) =>
       prev === NOTIFIER_KEY || (prev && payload.config.schedules.some((s) => s.id === prev))
         ? prev
         : payload.config.schedules[0]?.id ?? null
     );
-  }, [open, payload]);
+  }, [payload, dirty]);
 
-  const requestClose = useCallback(() => {
+  const requestClose = () => {
     if (dirty) setConfirm({ kind: "close" });
     else onClose();
-  }, [dirty, onClose]);
+  };
+
+  const save = async () => {
+    if (draft && dirty && !saving && (await onSave(draft))) setDirty(false);
+  };
 
   useEffect(() => {
-    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (confirm) return;
-      if (e.key === "Escape") requestClose();
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-        e.preventDefault();
-        if (draft && dirty && !saving) void onSave(draft);
-      }
+      if (confirm || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "s") return;
+      e.preventDefault();
+      void save();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, confirm, requestClose, draft, dirty, saving, onSave]);
-
-  if (!open) return null;
+  });
 
   if (!payload || !draft) {
     return (
@@ -345,7 +399,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
         ) : (
           <div className="callout danger" role="alert">
             <Icon name="alert" />
-            <div>
+            <div className="callout-main">
               <strong>无法加载定时巡检配置</strong>
               <p>{error || "请确认 Studio 后端已重启为最新版本，然后点击「重试」。"}</p>
             </div>
@@ -437,6 +491,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
     }
   };
 
+  const batchStages = STAGES.filter(({ key }) => key !== "login" || Object.values(selectedBatch?.brokers ?? {}).some((row) => row.login));
   const deviceKnown = selected ? devices.some((d) => d.serial === selected.device) : true;
   const calendarHint = (cal: ScheduleItem["calendar"]) =>
     CALENDAR_OPTIONS.find((c) => c.value === cal)?.label ?? cal;
@@ -453,7 +508,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
       <>
         <Section
           title="券商队列"
-          aside={<span className="muted-text">按顺序串行执行 · 已选 {chosen.length} 家</span>}
+          aside={<span className="muted-text">按顺序依次执行，共 {chosen.length} 家</span>}
         >
           {chosen.length === 0 ? (
             <div className="empty-inline">尚未选择券商。从下方添加。</div>
@@ -463,7 +518,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
                 <li key={bid} className="queue-row">
                   <span className="queue-idx">{idx + 1}</span>
                   <span className="queue-name">{brokerName(bid)}</span>
-                  <span className="queue-id mono">{bid}</span>
+                  <span className="queue-id">{bid}</span>
                   <span className="queue-actions">
                     <button
                       type="button"
@@ -512,180 +567,108 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
           )}
         </Section>
 
-        <Section title="执行阶段" aside={<span className="muted-text">时间均为设备所在时区</span>}>
-          <ol className="timeline">
-            <li className="tl-item">
-              <div className="tl-marker">1</div>
-              <div className="tl-body">
-                <div className="tl-head">
-                  <strong>盘前预埋下单</strong>
-                  <span className="tl-window mono">
-                    {stages.place.time} → {stages.place.cutoff}
-                  </span>
-                </div>
-                <div className="grid g4">
-                  <Field label="开始时间">
-                    <TimeInput
-                      ariaLabel="Stage 1 开始时间"
-                      value={stages.place.time}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.place.time = v))}
-                    />
-                  </Field>
-                  <Field label="硬截止" hint="到点未完成即放弃">
-                    <TimeInput
-                      ariaLabel="Stage 1 硬截止"
-                      value={stages.place.cutoff}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.place.cutoff = v))}
-                    />
-                  </Field>
-                  <Field label="工作流" className="span2">
-                    <WorkflowSelect
-                      value={stages.place.workflow_id}
-                      workflows={workflows}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.place.workflow_id = v))}
-                    />
-                  </Field>
-                  <Field label="页面偏离时" className="span2">
-                    <Segmented
-                      size="sm"
-                      value={stages.place.on_divergence}
-                      options={DIVERGENCE_OPTIONS}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.place.on_divergence = v))}
-                    />
-                  </Field>
-                  <Field label="单家超时（秒）">
-                    <input
-                      type="number"
-                      className="inp"
-                      min={1}
-                      value={stages.place.per_broker_timeout_s}
-                      onChange={(e) =>
-                        updateSelected(
-                          (i) => void (i.stages!.place.per_broker_timeout_s = Number(e.target.value) || 150)
-                        )
-                      }
-                    />
-                  </Field>
-                </div>
-              </div>
-            </li>
-
-            <li className="tl-item accent">
-              <div className="tl-marker">2</div>
-              <div className="tl-body">
-                <div className="tl-head">
-                  <strong>极速撤单</strong>
-                  <span className="tl-window mono">
-                    {stages.cancel.time} → {stages.cancel.cutoff}
-                  </span>
-                  <span className="badge info">时间敏感</span>
-                </div>
-                <div className="grid g4">
-                  <Field label="预热" hint="提前进入撤单页">
-                    <TimeInput
-                      ariaLabel="Stage 2 预热时间"
-                      value={stages.cancel.prewarm_time}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.cancel.prewarm_time = v))}
-                    />
-                  </Field>
-                  <Field label="开始撤单">
-                    <TimeInput
-                      ariaLabel="Stage 2 开始撤单时间"
-                      value={stages.cancel.time}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.cancel.time = v))}
-                    />
-                  </Field>
-                  <Field label="硬截止">
-                    <TimeInput
-                      ariaLabel="Stage 2 硬截止"
-                      value={stages.cancel.cutoff}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.cancel.cutoff = v))}
-                    />
-                  </Field>
-                  <Field label="单家超时（秒）">
-                    <input
-                      type="number"
-                      className="inp"
-                      min={1}
-                      value={stages.cancel.per_broker_timeout_s}
-                      onChange={(e) =>
-                        updateSelected(
-                          (i) => void (i.stages!.cancel.per_broker_timeout_s = Number(e.target.value) || 40)
-                        )
-                      }
-                    />
-                  </Field>
-                  <Field label="工作流" className="span2">
-                    <WorkflowSelect
-                      value={stages.cancel.workflow_id}
-                      workflows={workflows}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.cancel.workflow_id = v))}
-                    />
-                  </Field>
-                  <Field label="页面偏离时" className="span2">
-                    <Segmented
-                      size="sm"
-                      value={stages.cancel.on_divergence}
-                      options={DIVERGENCE_OPTIONS}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.cancel.on_divergence = v))}
-                    />
-                  </Field>
-                </div>
-                <Switch
-                  checked={stages.cancel.defer_unready_once}
-                  onChange={(v) => updateSelected((i) => void (i.stages!.cancel.defer_unready_once = v))}
-                  label="撤单按钮未出现时，移到队尾再试一次"
-                />
-              </div>
-            </li>
-
-            <li className="tl-item">
-              <div className="tl-marker">3</div>
-              <div className="tl-body">
-                <div className="tl-head">
-                  <strong>撤单终态与资金核对</strong>
-                  <span className="tl-window mono">≤ {stages.verify.time}</span>
-                  <span className="badge muted">只读</span>
-                </div>
-                <div className="grid g4">
-                  <Field label="兜底触发时间" hint="最晚在此时开始">
-                    <TimeInput
-                      ariaLabel="Stage 3 兜底触发时间"
-                      value={stages.verify.time}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.verify.time = v))}
-                    />
-                  </Field>
-                  <Field label="单家超时（秒）">
-                    <input
-                      type="number"
-                      className="inp"
-                      min={1}
-                      value={stages.verify.per_broker_timeout_s}
-                      onChange={(e) =>
-                        updateSelected(
-                          (i) => void (i.stages!.verify.per_broker_timeout_s = Number(e.target.value) || 120)
-                        )
-                      }
-                    />
-                  </Field>
-                  <Field label="工作流" className="span2">
-                    <WorkflowSelect
-                      value={stages.verify.workflow_id}
-                      workflows={workflows}
-                      onChange={(v) => updateSelected((i) => void (i.stages!.verify.workflow_id = v))}
-                    />
-                  </Field>
-                </div>
-                <Switch
-                  checked={stages.verify.run_after_cancel}
-                  onChange={(v) => updateSelected((i) => void (i.stages!.verify.run_after_cancel = v))}
-                  label="撤单全部完成后立即开始核验并出图（不等兜底时间）"
-                />
-              </div>
-            </li>
-          </ol>
+        <Section
+          title="执行阶段"
+          aside={
+            !stages.login && (
+              <button
+                type="button"
+                className="btn btn-ghost sm"
+                onClick={() =>
+                  updateSelected((i) => {
+                    i.stages = {
+                      login: {
+                        time: "08:30:00",
+                        cutoff: i.stages!.place.time,
+                        workflow_id: "broker-morning-login",
+                        on_divergence: "stop",
+                        per_broker_timeout_s: 60,
+                      },
+                      ...i.stages!,
+                    };
+                  })
+                }
+              >
+                <Icon name="plus" size={14} /> 预登录
+              </button>
+            )
+          }
+        >
+          <ol className="timeline">{STAGES.filter(({ key }) => stages[key]).map((def, idx) => renderStage(stages, def, idx + 1))}</ol>
         </Section>
       </>
+    );
+  };
+
+  const renderStage = (stages: NonNullable<ScheduleItem["stages"]>, def: (typeof STAGES)[number], number: number) => {
+    const { key, title, times } = def;
+    const stage = stages[key]!;
+    const set = (patch: Record<string, unknown>) => updateSelected((i) => void Object.assign(i.stages![key]!, patch));
+    const id = (name: string) => `stage-${key}-${name}`;
+    return (
+      <li key={key} className="tl-item">
+        <div className="tl-marker">{number}</div>
+        <div className="tl-body">
+          <div className="tl-head">
+            <strong>{title}</strong>
+            {key === "login" && (
+              <button
+                type="button"
+                className="icon-btn"
+                title="移除预登录阶段"
+                aria-label="移除预登录阶段"
+                onClick={() => updateSelected((i) => void delete i.stages!.login)}
+              >
+                <Icon name="x" size={14} />
+              </button>
+            )}
+          </div>
+          <div className="stage-times">
+            {times.map(({ field, label, hint }) => (
+              <Field key={field} label={label} hint={hint} htmlFor={id(field)}>
+                <TimeInput
+                  id={id(field)}
+                  ariaLabel={`${title} ${label}时间`}
+                  value={String((stage as unknown as Record<string, unknown>)[field] ?? "")}
+                  onChange={(v) => set({ [field]: v })}
+                />
+              </Field>
+            ))}
+          </div>
+          {key === "verify" && (
+            <Switch
+              checked={stages.verify.run_after_cancel}
+              onChange={(v) => set({ run_after_cancel: v })}
+              label="撤单全部完成后立即开始，不等到最晚时间"
+            />
+          )}
+          <Disclosure label="高级设置">
+            <Field label="工作流" htmlFor={id("workflow")}>
+              <WorkflowSelect id={id("workflow")} value={stage.workflow_id} workflows={workflows} onChange={(v) => set({ workflow_id: v })} />
+            </Field>
+            <div className="grid g2">
+              <Field label="页面偏离时">
+                <Segmented
+                  ariaLabel={`${title}：页面偏离时`}
+                  value={stage.on_divergence}
+                  options={DIVERGENCE_OPTIONS}
+                  onChange={(v) => set({ on_divergence: v })}
+                />
+              </Field>
+              <Field label="单家超时（秒）" htmlFor={id("timeout")}>
+                <SecondsInput id={id("timeout")} value={stage.per_broker_timeout_s} onChange={(v) => set({ per_broker_timeout_s: v })} />
+              </Field>
+            </div>
+            {key === "cancel" && (
+              <Switch
+                checked={stages.cancel.defer_unready_once}
+                onChange={(v) => set({ defer_unready_once: v })}
+                label="撤单按钮未出现时，移到队尾再试一次"
+              />
+            )}
+          </Disclosure>
+        </div>
+      </li>
     );
   };
 
@@ -731,7 +714,6 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
                 onChange={(v) => updateSelected((i) => void (i.jobs![idx].workflow_id = v))}
               />
               <Segmented
-                size="sm"
                 ariaLabel="页面偏离时"
                 value={job.on_divergence}
                 options={DIVERGENCE_OPTIONS}
@@ -770,7 +752,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
         <div className="grid g2">
           <Field label="推送脚本路径" hint="本地私有脚本，例如 push_pic.py" className="span2">
             <input
-              className="inp mono"
+              className="inp"
               value={draft.notifier.module_path}
               placeholder="/path/to/push_pic.py"
               onChange={(e) => updateDraft((cfg) => void (cfg.notifier.module_path = e.target.value))}
@@ -778,7 +760,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
           </Field>
           <Field label="汇总群 ID" hint="多个用逗号分隔">
             <input
-              className="inp mono"
+              className="inp"
               value={draft.notifier.summary_groups.join(", ")}
               placeholder="group_id_1, group_id_2"
               onChange={(e) =>
@@ -788,7 +770,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
           </Field>
           <Field label="告警群 ID" hint="留空则发往汇总群">
             <input
-              className="inp mono"
+              className="inp"
               value={draft.notifier.alert_groups.join(", ")}
               placeholder="留空 = 同汇总群"
               onChange={(e) => updateDraft((cfg) => void (cfg.notifier.alert_groups = splitCsv(e.target.value)))}
@@ -825,7 +807,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
           <div className="sched-meta">
             <span className="mono">{item.id}</span>
             <span>·</span>
-            <span>{item.kind === "staged_broker_inspection" ? "早盘三阶段" : "通用工作流"}</span>
+            <span>{item.kind === "staged_broker_inspection" ? "券商巡检" : "通用工作流"}</span>
             {selectedState?.next_day && (
               <>
                 <span>·</span>
@@ -882,7 +864,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
             }
           >
             <input
-              className="inp mono"
+              className="inp"
               list="sched-device-list"
               value={item.device}
               placeholder="ADB serial，如 <device-serial>"
@@ -894,19 +876,17 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
               ))}
             </datalist>
           </Field>
-          <Field label="额外跳过的日期">
-            <DateList
-              values={item.exclude_dates}
-              onChange={(v) => updateSelected((i) => void (i.exclude_dates = v))}
-            />
-          </Field>
-          <Field label="额外补跑的日期">
-            <DateList
-              values={item.include_dates}
-              onChange={(v) => updateSelected((i) => void (i.include_dates = v))}
-            />
-          </Field>
         </div>
+        <Disclosure label="跳过或补跑的日期" open={item.exclude_dates.length + item.include_dates.length > 0}>
+          <div className="grid g2">
+            <Field label="额外跳过">
+              <DateList label="额外跳过的日期" values={item.exclude_dates} onChange={(v) => updateSelected((i) => void (i.exclude_dates = v))} />
+            </Field>
+            <Field label="额外补跑">
+              <DateList label="额外补跑的日期" values={item.include_dates} onChange={(v) => updateSelected((i) => void (i.include_dates = v))} />
+            </Field>
+          </div>
+        </Disclosure>
       </Section>
 
       {item.kind === "staged_broker_inspection" && item.stages ? renderStaged(item) : renderGeneric(item)}
@@ -926,16 +906,14 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
             <thead>
               <tr>
                 <th>券商</th>
-                <th>1 · 下单</th>
-                <th>2 · 撤单</th>
-                <th>3 · 核验</th>
+                {batchStages.map(({ key, short }) => <th key={key}>{short}</th>)}
               </tr>
             </thead>
             <tbody>
               {Object.values(selectedBatch.brokers).map((row) => (
                 <tr key={row.broker_id}>
                   <td>{row.broker_name}</td>
-                  {(["place", "cancel", "verify"] as const).map((k) => {
+                  {batchStages.map(({ key: k }) => {
                     const b = stageBadge(row[k]?.status);
                     return (
                       <td key={k}>
@@ -955,41 +933,28 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
   );
 
   return (
-    <div className="overlay sheet-overlay" onMouseDown={requestClose}>
-      <div
-        className="sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label="定时巡检"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
+    <Modal className="sheet" aria-label="定时巡检" onClose={requestClose}>
         <header className="sheet-head">
-          <div className="sheet-title">
-            <Icon name="clock" size={18} />
-            <h2>定时巡检</h2>
-            <span className={`daemon-pill ${daemon.running ? "ok" : "warn"}`}>
-              <StatusDot tone={daemon.running ? "ok" : "warn"} />
-              {daemon.running ? `调度进程运行中 · PID ${daemon.pid}` : "调度进程未运行"}
+          <h2>定时巡检</h2>
+          {daemon.running && (
+            <span className="daemon-state">
+              <StatusDot tone="ok" /> 调度进程运行中 · PID {daemon.pid}
             </span>
-          </div>
-          <div className="sheet-head-actions">
-            <button type="button" className="btn btn-ghost sm" onClick={onRefresh} title="重新读取配置与运行状态">
-              <Icon name="refresh" size={14} /> 刷新
-            </button>
-            <button type="button" className="icon-btn" aria-label="关闭" title="关闭 (Esc)" onClick={requestClose}>
-              <Icon name="x" />
-            </button>
-          </div>
+          )}
+          <button type="button" className="icon-btn" aria-label="刷新" title="重新读取配置与运行状态" disabled={loading} onClick={onRefresh}>
+            <Icon name="refresh" size={15} />
+          </button>
+          <button type="button" className="icon-btn" aria-label="关闭" title="关闭 (Esc)" onClick={requestClose}>
+            <Icon name="x" />
+          </button>
         </header>
 
         {!daemon.running && (
           <div className="sheet-notice">
             <Icon name="alert" size={15} />
-            <span>保存的计划不会自动运行，需先在服务器上启动调度进程：</span>
-            <code className="mono">{START_CMD}</code>
+            <span>调度进程未运行，计划不会自动执行。在服务器上运行：</span>
+            <code>{START_CMD}</code>
             <button type="button" className="btn btn-ghost sm" onClick={copyStartCmd}>
-              <Icon name={copiedCmd ? "check" : "copy"} size={14} />
               {copiedCmd ? "已复制" : "复制"}
             </button>
           </div>
@@ -1006,21 +971,19 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
                   className="btn btn-ghost sm"
                   aria-haspopup="menu"
                   aria-expanded={addMenu}
-                  onClick={() => setAddMenu((v) => !v)}
+                  onClick={() => setAddMenu(true)}
                 >
                   <Icon name="plus" size={14} /> 新建
                 </button>
                 {addMenu && (
-                  <div className="menu" role="menu" onMouseLeave={() => setAddMenu(false)}>
-                    <button type="button" role="menuitem" onClick={() => addSchedule("staged_broker_inspection")}>
-                      <strong>早盘三阶段</strong>
-                      <span>下单 → 撤单 → 核验，按券商队列串行</span>
+                  <Menu label="新建计划" onClose={() => setAddMenu(false)}>
+                    <button type="button" role="menuitem" className="menu-item" onClick={() => addSchedule("staged_broker_inspection")}>
+                      券商巡检：下单、撤单、核验
                     </button>
-                    <button type="button" role="menuitem" onClick={() => addSchedule("workflow")}>
-                      <strong>通用工作流</strong>
-                      <span>在固定时间依次运行若干工作流</span>
+                    <button type="button" role="menuitem" className="menu-item" onClick={() => addSchedule("workflow")}>
+                      通用工作流：固定时间依次运行
                     </button>
-                  </div>
+                  </Menu>
                 )}
               </div>
             </div>
@@ -1076,8 +1039,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
               renderSchedule(selected)
             ) : (
               <div className="empty-state">
-                <Icon name="clock" size={28} />
-                <p>选择左侧计划，或新建一个。</p>
+                <p>选择左侧计划，或新建一个</p>
               </div>
             )}
           </div>
@@ -1092,7 +1054,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
               </>
             ) : (
               <>
-                <Icon name="check" size={14} /> 已与 <code className="mono">{payload.config_path}</code> 同步
+                已与 {payload.config_path} 同步
               </>
             )}
           </span>
@@ -1104,14 +1066,13 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
               type="button"
               className="btn btn-primary"
               disabled={!dirty || saving}
-              onClick={() => void onSave(draft)}
+              onClick={() => void save()}
               title="⌘S / Ctrl+S"
             >
               {saving ? "保存中…" : "保存"}
             </button>
           </span>
         </footer>
-      </div>
 
       {confirm?.kind === "close" && (
         <Dialog
@@ -1186,7 +1147,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({
           }
         />
       )}
-    </div>
+    </Modal>
   );
 };
 

@@ -1,7 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Background,
-  BackgroundVariant,
   Controls,
   MarkerType,
   PanOnScrollMode,
@@ -14,14 +12,24 @@ import {
 } from "@xyflow/react";
 import { api, ApiError } from "./api";
 import { BranchEditor } from "./components/BranchEditor";
-import { Inspector, type ChatItem, type InspectorTab } from "./components/Inspector";
+import { Inspector, type ChatItem, type InspectorTab, type StepEdits } from "./components/Inspector";
 import { PlusEdge, type PlusFlowEdge } from "./components/PlusEdge";
 import { ScheduleModal } from "./components/ScheduleModal";
 import { TrialDialog, type TrialLaunchOptions } from "./components/TrialDialog";
-import { classifyTrialState, TrialLogPanel } from "./components/TrialLogPanel";
-import { Dialog, Icon, Segmented, StatusDot, type IconName } from "./components/ui";
-import { BRANCHED_WIDTH, layoutFlow, STEP_HEIGHT, STEP_WIDTH } from "./flowLayout";
-import { AppendNode, StepNode, type AppendFlowNode, type StepFlowNode } from "./components/StepNode";
+import { classifyTrialState, runStatusLabel, TrialLogPanel } from "./components/TrialLogPanel";
+import { Dialog, Icon, Menu, Segmented, StatusDot, type IconName } from "./components/ui";
+import { WorkflowSettings } from "./components/WorkflowSettings";
+import { BYPASS_OFFSET, layoutFlow, STEP_GAP, STEP_HEIGHT, STEP_WIDTH } from "./flowLayout";
+import {
+  AppendNode,
+  LoopNode,
+  noteWidth,
+  StepNode,
+  type AppendFlowNode,
+  type LoopFlowNode,
+  type StepFlowNode,
+} from "./components/StepNode";
+import { viewStep } from "./stepView";
 import type {
   AgentProposalResponse,
   DeviceInfo,
@@ -38,7 +46,7 @@ import type {
   WorkflowListItem,
 } from "./types";
 
-const nodeTypes: NodeTypes = { stepNode: StepNode, appendNode: AppendNode };
+const nodeTypes: NodeTypes = { stepNode: StepNode, appendNode: AppendNode, loopNode: LoopNode };
 const edgeTypes: EdgeTypes = { plusEdge: PlusEdge };
 const NODE_ORIGIN: NodeOrigin = [0.5, 0];
 
@@ -49,44 +57,56 @@ const COLLAPSE_RIGHT_THRESHOLD = 160;
 const MIN_CANVAS_WIDTH = 320;
 const DEFAULT_LOG_HEIGHT = 260;
 const MIN_LOG_HEIGHT = 140;
-const CANVAS_TOP = 28;
+const CANVAS_TOP = 68;
+const LOOP_HEAD_HEIGHT = 44;
+const EDGE_COLOR = "#aeaeb2";
+const EDGE_TAKEN_COLOR = "#0066cc";
+const CONTROL_LABELS = {
+  "controls.ariaLabel": "画布缩放",
+  "controls.zoomIn.ariaLabel": "放大",
+  "controls.zoomOut.ariaLabel": "缩小",
+  "controls.fitView.ariaLabel": "显示全部",
+};
+const STAGE_LABELS: Record<string, string> = { login: "预登录", place: "下单", cancel: "撤单", verify: "核验" };
 
 type InsertKind = "assert_scoped_field" | "tap_selector" | "input_text" | "wait";
 
 const INSERT_OPTIONS: Array<{ kind: InsertKind; icon: IconName; title: string; desc: string }> = [
-  { kind: "assert_scoped_field", icon: "check", title: "检查字段", desc: "在限定范围内核对业务状态" },
-  { kind: "tap_selector", icon: "play", title: "点击控件", desc: "点击页面上唯一的控件" },
-  { kind: "input_text", icon: "edit", title: "输入文本", desc: "向输入框填入内容" },
+  { kind: "assert_scoped_field", icon: "verify", title: "检查字段", desc: "在限定范围内核对业务状态" },
+  { kind: "tap_selector", icon: "tap", title: "点击控件", desc: "点击页面上唯一的控件" },
+  { kind: "input_text", icon: "input", title: "输入文本", desc: "向输入框填入内容" },
   { kind: "wait", icon: "clock", title: "等待", desc: "等待界面稳定" },
 ];
 
 /* Keeps the canvas fitted to width when the panel resizes or the workflow changes. */
-function CanvasViewport({ workflowKey, contentWidth }: { workflowKey: string; contentWidth: number }) {
+function CanvasViewport({ workflowKey, left, right }: { workflowKey: string; left: number; right: number }) {
   const width = useStore((state) => state.width);
   const { getViewport, setViewport, viewportInitialized } = useReactFlow();
-  const previous = useRef<{ width: number; workflowKey: string; contentWidth: number; fitZoom: number } | null>(null);
+  const previous = useRef<{ width: number; key: string; fitZoom: number } | null>(null);
 
   useLayoutEffect(() => {
     if (!viewportInitialized || width <= 0) return;
     const last = previous.current;
-    const fitZoom = Math.max(0.05, Math.min(1, (width - 48) / contentWidth));
-    previous.current = { width, workflowKey, contentWidth, fitZoom };
-    if (last?.workflowKey !== workflowKey || last.contentWidth !== contentWidth) {
-      void setViewport({ x: width / 2, y: CANVAS_TOP, zoom: fitZoom });
+    const key = `${workflowKey}:${left}:${right}`;
+    const fitZoom = Math.max(0.05, Math.min(1, (width - 48) / (left + right)));
+    previous.current = { width, key, fitZoom };
+    if (last?.key !== key) {
+      // Steps stay on the centre line while there is room for the longer side.
+      const centred = 2 * Math.max(left, right) <= width - 48;
+      const x = width / 2 + (centred ? 0 : ((left - right) / 2) * fitZoom);
+      const keepScroll = last?.key.startsWith(`${workflowKey}:`);
+      void setViewport({ x, y: keepScroll ? getViewport().y : CANVAS_TOP, zoom: fitZoom });
     } else if (width !== last.width) {
       const viewport = getViewport();
-      const baseZoom = viewport.zoom > 0 && Number.isFinite(viewport.zoom) ? viewport.zoom : fitZoom;
-      const zoom = Math.abs(baseZoom - last.fitZoom) < 0.001 ? fitZoom : baseZoom;
-      const scale = zoom / baseZoom;
-      const vx = Number.isFinite(viewport.x) ? viewport.x : last.width / 2;
-      const vy = Number.isFinite(viewport.y) ? viewport.y : CANVAS_TOP;
+      const zoom = Math.abs(viewport.zoom - last.fitZoom) < 0.001 ? fitZoom : viewport.zoom;
+      const scale = zoom / viewport.zoom;
       void setViewport({
-        x: width / 2 + (vx - last.width / 2) * scale,
-        y: CANVAS_TOP + (vy - CANVAS_TOP) * scale,
+        x: width / 2 + (viewport.x - last.width / 2) * scale,
+        y: CANVAS_TOP + (viewport.y - CANVAS_TOP) * scale,
         zoom,
       });
     }
-  }, [contentWidth, getViewport, setViewport, viewportInitialized, width, workflowKey]);
+  }, [left, right, getViewport, setViewport, viewportInitialized, width, workflowKey]);
 
   return null;
 }
@@ -95,15 +115,19 @@ function CanvasViewport({ workflowKey, contentWidth }: { workflowKey: string; co
 function FocusSelected({ index, positions }: { index: number | null; positions: Array<{ x: number; y: number }> }) {
   const height = useStore((state) => state.height);
   const { getViewport, setViewport, viewportInitialized } = useReactFlow();
+  const aim = useRef({ x: 0, y: 0, zoom: 1, until: 0 });
   useEffect(() => {
     if (!viewportInitialized || index == null || height <= 0) return;
     const p = positions[index];
     if (!p) return;
-    const { x, y, zoom } = getViewport();
+    // While a pan is still running, judge from where it will end, not from the half-way position.
+    const { x, y, zoom } = performance.now() < aim.current.until ? aim.current : getViewport();
     const top = p.y * zoom + y;
     const bottom = (p.y + STEP_HEIGHT) * zoom + y;
     if (top < 12 || bottom > height - 12) {
-      void setViewport({ x, y: height / 2 - (p.y + STEP_HEIGHT / 2) * zoom, zoom }, { duration: 220 });
+      const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 200;
+      aim.current = { x, y: height / 2 - (p.y + STEP_HEIGHT / 2) * zoom, zoom, until: performance.now() + duration };
+      void setViewport(aim.current, { duration, interpolate: "linear" });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [index, viewportInitialized]);
@@ -119,7 +143,8 @@ type DialogState =
   | { kind: "trial" }
   | { kind: "cancelTrial"; id: string }
   | { kind: "deleteStep"; index: number }
-  | { kind: "create" };
+  | { kind: "create" }
+  | { kind: "settings" };
 
 export default function App() {
   const [workflows, setWorkflows] = useState<WorkflowListItem[]>([]);
@@ -187,6 +212,9 @@ export default function App() {
   const [newWfName, setNewWfName] = useState("查询指定物流单并核查状态");
   const [newWfTemplate, setNewWfTemplate] = useState<"logistics_demo" | "blank">("logistics_demo");
   const [newWfPkg, setNewWfPkg] = useState("");
+
+  // Unsaved step edits per workflow revision, so switching steps or versions never drops them.
+  const [editsByRevision, setEditsByRevision] = useState<Record<string, StepEdits>>({});
 
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<{ tone: "ok" | "danger" | "warn"; text: string; id: number } | null>(null);
@@ -287,9 +315,10 @@ export default function App() {
       if (prev != null && prev < wfRes.nodes.length) return prev;
       return wfRes.nodes.length > 0 ? 0 : null;
     });
+    const latestRun = runsRes.runs.find((run) => run.workflow_version === wfRes.version) ?? runsRes.runs[0];
     const [diffRes, detail] = await Promise.all([
       api.getDiff(wfId, wfRes.version).catch(() => null),
-      runsRes.runs.length > 0 ? api.getRunDetail(wfId, runsRes.runs[0].run_id).catch(() => null) : Promise.resolve(null),
+      latestRun ? api.getRunDetail(wfId, latestRun.run_id).catch(() => null) : Promise.resolve(null),
     ]);
     if (requestSequence.current !== request) return;
     setDiff(diffRes);
@@ -332,7 +361,7 @@ export default function App() {
       if (data.workflow_id === selectedWfIdRef.current && data.version === workflowVersionRef.current) {
         loadWorkflowDetail(data.workflow_id, data.version).catch((err) => notify("rose", String(err)));
         setMode("run");
-        setInspectorTab("review");
+        setInspectorTab("step");
       }
     },
     [upsertTrial, fetchTrialLogs, notify, loadWorkflowDetail]
@@ -396,8 +425,10 @@ export default function App() {
       setSchedulesPayload(await api.saveSchedules(config));
       setLastCli("uv run mobilerun workflow schedule list");
       notify("emerald", "定时计划已保存，调度进程会自动重新加载");
+      return true;
     } catch (err) {
       notify("rose", err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setSavingSchedules(false);
     }
@@ -587,16 +618,61 @@ export default function App() {
     }
   };
 
+  const draftKey = workflow ? `${workflow.id}:${workflow.version}:` : "";
+  const editsKey = draftKey + (workflow?.revision ?? "");
+  const edits = editsByRevision[editsKey] ?? {};
+  const unsavedCount = Object.keys(edits).length;
+  const clearEdits = () => setEditsByRevision(({ [editsKey]: _, ...rest }) => rest);
+
+  const handleEditStep = (index: number, fields: Record<string, unknown>) => {
+    const saved = workflow?.nodes[index]?.action ?? {};
+    const isBlank = (value: unknown) => value == null || value === "" || value === false;
+    const next = { ...edits[index], ...fields };
+    for (const key of Object.keys(fields)) {
+      const same = JSON.stringify(next[key]) === JSON.stringify(saved[key]) || (!(key in saved) && isBlank(next[key]));
+      if (same) delete next[key];
+    }
+    setEditsByRevision((prev) => {
+      const { [index]: _, ...others } = prev[editsKey] ?? {};
+      return { ...prev, [editsKey]: Object.keys(next).length ? { ...others, [index]: next } : others };
+    });
+  };
+
+  // Step indexes may mean other steps once the draft moved on elsewhere, so those edits cannot be kept.
+  useEffect(() => {
+    const stale = Object.keys(editsByRevision).filter(
+      (key) => draftKey && key.startsWith(draftKey) && key !== editsKey && Object.keys(editsByRevision[key]).length
+    );
+    if (!stale.length) return;
+    setEditsByRevision((prev) => Object.fromEntries(Object.entries(prev).filter(([key]) => !stale.includes(key))));
+    notify("amber", "草稿已在别处更新，未保存的修改没有保留");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editsKey]);
+
+  useEffect(() => {
+    if (!unsavedCount) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [unsavedCount]);
+
   const handlePatch = async (
-    operations: PatchOperation[],
+    ownOperations: PatchOperation[],
     rationale: string,
     actor = "tester",
     revision = workflow?.revision
   ) => {
     if (!workflow || !revision) return false;
+    // Unsaved edits go first: their indexes are only valid before an insert or delete.
+    const operations: PatchOperation[] = [
+      ...Object.entries(edits).map(([index, fields]) => ({ op: "update_step" as const, index: Number(index), fields })),
+      ...ownOperations,
+    ];
+    if (!operations.length) return true;
     setBusy(true);
     try {
       const res = await api.applyPatch(workflow.id, workflow.version, operations, revision, rationale, actor);
+      clearEdits();
       setWorkflow(res.workflow);
       setDiff(res.diff);
       setPreviewProposal(null);
@@ -611,6 +687,11 @@ export default function App() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleSaveEdits = () => {
+    const indexes = Object.keys(edits).map((index) => Number(index) + 1);
+    return handlePatch([], `修改第 ${indexes.join("、")} 步`);
   };
 
   const handleInsertStep = async (insertIndex: number, kind: InsertKind) => {
@@ -786,8 +867,15 @@ export default function App() {
 
   const handleSelectRun = async (runId: string) => {
     if (!workflow) return;
-    setActiveRun(await api.getRunDetail(workflow.id, runId));
-    setMode("run");
+    try {
+      // Results only make sense on the version that produced them.
+      const version = runs.find((run) => run.run_id === runId)?.workflow_version;
+      if (version != null && version !== workflow.version) await loadWorkflowDetail(workflow.id, version);
+      setActiveRun(await api.getRunDetail(workflow.id, runId));
+      setMode("run");
+    } catch (err) {
+      notify("rose", err instanceof Error ? err.message : String(err));
+    }
   };
 
   const matchingRun =
@@ -806,9 +894,11 @@ export default function App() {
       ? "试跑进行中"
       : !workflow.validation.valid
         ? "工作流校验未通过"
-        : !selectedDevice
-          ? "请先选择一台设备"
-          : null;
+        : unsavedCount
+          ? "有未保存的修改"
+          : !selectedDevice
+            ? "请先选择一台设备"
+            : null;
 
   const displayedBranches = previewProposal?.proposal.preview_branches ?? workflow?.branches;
   const canInsertBranch = (index: number) =>
@@ -839,32 +929,29 @@ export default function App() {
   const selectStep = useCallback((index: number) => {
     setSelectedStepIndex(index);
     setInsertPopup(null);
-    if (window.innerWidth > 860) setRightCollapsed(false);
+    setRightCollapsed(false);
   }, []);
 
-  /* keyboard: ↑/↓ moves between steps */
+  /* keyboard: ↑/↓ moves between steps, ⌘S saves them */
   const nodeCount = (previewProposal?.proposal.preview_nodes || workflow?.nodes || []).length;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (dialog || showScheduleModal || branchEditor) return;
-      const t = e.target;
-      if (t instanceof Element && (t.closest("input, textarea, select, [contenteditable=true]") || (t as HTMLElement).isContentEditable)) return;
-      if (e.key === "Escape") {
-        setOpenMenu(null);
-        setInsertPopup(null);
+      if (e.defaultPrevented || document.querySelector("dialog[open]")) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (unsavedCount && !busy && !document.querySelector(".inspector :invalid, .inspector [aria-invalid=true]")) void handleSaveEdits();
         return;
       }
-      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-      if (!nodeCount) return;
+      if (e.target instanceof Element && e.target.closest("input, textarea, select, [role=radio], [role=separator]")) return;
+      if ((e.key !== "ArrowDown" && e.key !== "ArrowUp") || !nodeCount) return;
       e.preventDefault();
-      setSelectedStepIndex((cur) => {
-        if (cur == null) return 0;
-        return Math.max(0, Math.min(nodeCount - 1, cur + (e.key === "ArrowDown" ? 1 : -1)));
-      });
+      setSelectedStepIndex((cur) =>
+        cur == null ? 0 : Math.max(0, Math.min(nodeCount - 1, cur + (e.key === "ArrowDown" ? 1 : -1)))
+      );
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [dialog, showScheduleModal, branchEditor, nodeCount]);
+  });
 
   /* ---------------- resizing ---------------- */
 
@@ -925,30 +1012,54 @@ export default function App() {
 
   /* ---------------- flow graph ---------------- */
 
-  const { flowNodes, flowEdges, positions } = useMemo(() => {
-    if (!workflow) return { flowNodes: [], flowEdges: [], positions: [] as Array<{ x: number; y: number }> };
-    const displaySteps = previewProposal?.proposal.preview_nodes || workflow.nodes;
+  // The scheduler runs a stage workflow once per broker. Draw that loop only when an enabled plan does it.
+  const brokerLoop = useMemo(() => {
+    for (const plan of schedulesPayload?.config.schedules ?? []) {
+      const count = plan.brokers?.length ?? 0;
+      const stage = Object.entries(plan.stages ?? {}).find(([, s]) => s?.workflow_id === workflow?.id);
+      if (!plan.enabled || !stage || count < 2) continue;
+      const retries = stage[0] === "cancel" && plan.stages?.cancel.defer_unready_once;
+      return {
+        title: `对 ${count} 家券商依次执行`,
+        detail: `${STAGE_LABELS[stage[0]] ?? stage[0]}阶段${retries ? " · 未就绪的移到队尾再试一次" : " · 定时巡检"}`,
+      };
+    }
+    return null;
+  }, [schedulesPayload, workflow?.id]);
+
+  const openSchedules = useCallback(() => {
+    void refreshSchedules();
+    setShowScheduleModal(true);
+  }, [refreshSchedules]);
+
+  const flow = useMemo(() => {
+    if (!workflow) return null;
+    const steps = previewProposal?.proposal.preview_nodes || workflow.nodes;
     const previewIndices = new Set(previewProposal?.proposal.affected_indices || []);
-    const layout = layoutFlow(displaySteps.length, displayedBranches ?? []);
-    const joinIndices = new Set(displayedBranches?.map((branch) => branch.join_index));
+    const top = brokerLoop ? LOOP_HEAD_HEIGHT + STEP_GAP : 0;
+    const layout = layoutFlow(steps.length, displayedBranches ?? [], top, (i) => noteWidth(steps[i]));
     const evidenceByIndex = new Map(matchingRun?.steps.map((step) => [step.index, step]));
     const editable = mode === "edit" && isDraft && !previewProposal;
+    const arrow = (taken = false) => ({
+      type: MarkerType.ArrowClosed,
+      color: taken ? EDGE_TAKEN_COLOR : EDGE_COLOR,
+      width: 14,
+      height: 14,
+    });
+    const requestInsert = (insertIndex: number, x: number, y: number) => setInsertPopup({ insertIndex, x, y });
 
-    const nodesOut: Array<StepFlowNode | AppendFlowNode> = displaySteps.map((step, idx) => ({
+    const nodes: Array<StepFlowNode | AppendFlowNode | LoopFlowNode> = steps.map((step, idx) => ({
       id: `step-${idx}`,
       type: "stepNode",
       position: layout.positions[idx],
       width: STEP_WIDTH,
       height: STEP_HEIGHT,
-      initialWidth: STEP_WIDTH,
-      initialHeight: STEP_HEIGHT,
-      style: { width: STEP_WIDTH, height: STEP_HEIGHT },
-      draggable: false,
       data: {
         step,
         selected: selectedStepIndex === idx,
         previewHit: previewIndices.has(idx),
-        isJoin: joinIndices.has(idx),
+        unsaved: editable && idx in edits,
+        side: layout.positions[idx].x < 0 ? "left" : "right",
         diffState: diff?.step_statuses?.[String(idx)],
         mode,
         runEvidence: evidenceByIndex.get(idx),
@@ -956,55 +1067,76 @@ export default function App() {
       },
     }));
 
-    const edgesOut: PlusFlowEdge[] = layout.links.map((link) => ({
-      id: `edge-${link.from}-${link.to}-${link.choice ?? "next"}`,
-      source: `step-${link.from}`,
-      target: `step-${link.to}`,
-      type: "plusEdge",
-      markerEnd: { type: MarkerType.ArrowClosed, color: "#a1a1aa", width: 14, height: 14 },
-      data: {
-        insertIndex: link.insertIndex ?? link.to,
-        canInsert: link.insertIndex !== undefined && editable,
-        choice: link.choice,
-        taken: Boolean(link.choice && mode === "run" && evidenceByIndex.get(link.from)?.branch_taken === link.choice),
-        onRequestInsert: (insertIndex, x, y) => setInsertPopup({ insertIndex, x, y }),
-      },
-    }));
+    const edges: PlusFlowEdge[] = layout.links.map((link) => {
+      const taken = Boolean(link.choice && mode === "run" && evidenceByIndex.get(link.from)?.branch_taken === link.choice);
+      return {
+        id: `edge-${link.from}-${link.to}-${link.choice ?? "next"}`,
+        source: `step-${link.from}`,
+        target: `step-${link.to}`,
+        type: "plusEdge",
+        markerEnd: arrow(taken),
+        data: {
+          insertIndex: editable ? link.insertIndex : undefined,
+          choice: link.choice,
+          bypassX: link.bypassX,
+          taken,
+          onRequestInsert: requestInsert,
+        },
+      };
+    });
 
+    let tail = `step-${steps.length - 1}`;
     if (editable) {
-      const appendIdx = displaySteps.length;
-      nodesOut.push({
-        id: "append-node",
+      nodes.push({
+        id: "append",
         type: "appendNode",
         position: layout.appendPosition,
-        initialWidth: 160,
-        initialHeight: 36,
-        draggable: false,
-        data: { onAppend: (x, y) => setInsertPopup({ insertIndex: appendIdx, x, y }) },
+        width: 120,
+        height: 32,
+        data: { onAppend: (x, y) => requestInsert(steps.length, x, y) },
       });
-      if (appendIdx > 0) {
-        edgesOut.push({
-          id: "edge-tail",
-          source: `step-${appendIdx - 1}`,
-          target: "append-node",
-          type: "plusEdge",
-          data: { insertIndex: appendIdx, canInsert: false, onRequestInsert: () => {} },
-        });
-      }
+      if (steps.length) edges.push({ id: "edge-append", source: tail, target: "append", type: "plusEdge", data: {} });
+      tail = "append";
     }
-    return { flowNodes: nodesOut, flowEdges: edgesOut, positions: layout.positions };
-  }, [workflow, previewProposal, displayedBranches, selectedStepIndex, diff, mode, matchingRun, isDraft, selectStep]);
+
+    let { left } = layout;
+    if (brokerLoop && steps.length) {
+      const loopX = -(left + BYPASS_OFFSET - STEP_WIDTH / 2);
+      left = -loopX + 12;
+      nodes.push({
+        id: "loop",
+        type: "loopNode",
+        position: { x: 0, y: 0 },
+        width: STEP_WIDTH,
+        height: LOOP_HEAD_HEIGHT,
+        data: { ...brokerLoop, onOpen: openSchedules },
+      });
+      edges.push(
+        { id: "edge-loop-in", source: "loop", target: "step-0", type: "plusEdge", markerEnd: arrow(), data: {} },
+        { id: "edge-loop-back", source: tail, target: "loop", type: "plusEdge", markerEnd: arrow(), data: { loopX } }
+      );
+    }
+    // Without `measured`, React Flow drops every connector for a frame each time the nodes are rebuilt.
+    const sized = nodes.map((node) => ({ ...node, measured: { width: node.width, height: node.height } }) as typeof node);
+    return { nodes: sized, edges, positions: layout.positions, left, right: layout.right };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workflow, previewProposal, displayedBranches, selectedStepIndex, diff, mode, matchingRun, isDraft, selectStep, brokerLoop, openSchedules, editsByRevision]);
 
   /* ---------------- derived UI bits ---------------- */
 
   const schedulePaused = Object.values(schedulesPayload?.states || {}).some((s) => s.paused_for_review);
   const scheduleTone = schedulePaused ? "danger" : schedulesPayload?.daemon.running ? "ok" : "idle";
-  const currentListItem = workflows.find((w) => w.id === selectedWfId);
+  const scheduleState = schedulePaused ? "有计划已熔断暂停" : schedulesPayload?.daemon.running ? "调度进程运行中" : "调度进程未运行";
   const filteredWorkflows = workflows.filter((w) => {
     const q = wfQuery.trim().toLowerCase();
     return !q || w.name.toLowerCase().includes(q) || w.id.toLowerCase().includes(q);
   });
   const changeCount = diff?.changes?.length ?? 0;
+  const openInspector = (tab: InspectorTab) => {
+    setInspectorTab(tab);
+    setRightCollapsed(false);
+  };
+  const closeMenu = () => setOpenMenu(null);
 
   const copyCli = async () => {
     try {
@@ -1016,124 +1148,88 @@ export default function App() {
     }
   };
 
-  const legend = (
-    <div className="legend" aria-label="步骤类型图例">
-      <span><i className="kind-subflow" />子流程</span>
-      <span><i className="kind-act" />操作</span>
-      <span><i className="kind-assert" />检查</span>
-      <span><i className="kind-risk" />高风险</span>
-      {!!displayedBranches?.length && <span><i className="kind-branch" />分支</span>}
-    </div>
-  );
-
-  let contextBar: React.ReactNode = null;
-  if (workflow) {
-    if (previewProposal) {
-      contextBar = (
-        <div className="ctx preview">
-          <Icon name="sparkles" size={15} />
-          <span>
-            <strong>正在预览 Agent 的修改</strong> · 虚线框标出的是受影响的步骤，确认后才会写入草稿
-          </span>
-          <span className="ctx-actions">
-            <button type="button" className="btn btn-ghost sm" onClick={() => handleDiscardProposal(previewProposal.chatId)}>
-              放弃
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary sm"
-              disabled={busy}
-              onClick={() => handleApplyProposal(previewProposal.chatId, previewProposal.proposal)}
-            >
-              应用到草稿
-            </button>
-          </span>
-        </div>
-      );
-    } else if (mode === "run") {
-      contextBar = (
-        <div className="ctx run">
-          <Icon name="play" size={14} />
-          {matchingRun ? (
-            <>
-            <span>
-              正在显示运行结果 <code>{matchingRun.run_id}</code>
-              {typeof matchingRun.result?.status === "string" && <> · {String(matchingRun.result.status)}</>}
-            </span>
-            {problemStep && (
-              <button type="button" className="btn btn-ghost sm" onClick={() => selectStep(problemStep.index)}>
-                <Icon name="alert" size={13} /> 定位到第 {problemStep.index + 1} 步（{problemStep.failure_code || problemStep.status}）
-              </button>
-            )}
-            </>
-          ) : (
-            <span>这个版本还没有可显示的运行结果。</span>
-          )}
-          <span className="ctx-actions">
-            {runs.length > 0 && (
-              <button
-                type="button"
-                className="btn btn-ghost sm"
-                onClick={() => {
-                  setInspectorTab("review");
-                  setRightCollapsed(false);
-                }}
-              >
-                选择其他运行
-              </button>
-            )}
-            <button type="button" className="btn btn-ghost sm" onClick={() => setMode("edit")}>
-              返回编排
-            </button>
-          </span>
-          {legend}
-        </div>
-      );
-    } else if (!isDraft) {
-      contextBar = (
-        <div className="ctx readonly">
-          <Icon name="shield" size={14} />
-          <span>
-            <strong>线上版本 v{workflow.version}</strong> · 只读。点击右上角「创建草稿」开始修改，发布前不会影响线上。
-          </span>
-          {legend}
-        </div>
-      );
-    } else {
-      contextBar = (
-        <div className="ctx draft">
-          <Icon name="edit" size={14} />
-          <span>
-            <strong>草稿 v{workflow.version}</strong>
-            {workflow.parent_version != null && <> · 基于 v{workflow.parent_version}</>}
-            {changeCount > 0 ? (
-              <>
-                {" · "}
-                <button
-                  type="button"
-                  className="linkish"
-                  onClick={() => {
-                    setInspectorTab("review");
-                    setRightCollapsed(false);
-                  }}
-                >
-                  {changeCount} 处改动
-                </button>
-              </>
-            ) : (
-              " · 暂无改动"
-            )}
-            {!workflow.validation.valid && (
-              <span className="ctx-error" title={workflow.validation.errors.join("\n")}>
-                {" · "}
-                {workflow.validation.errors.length} 个校验错误
-              </span>
-            )}
-          </span>
-          {legend}
-        </div>
-      );
+  const startTrial = () => {
+    const spec = workflow?.trial_spec;
+    const usesProfiles = Boolean(spec?.profile_source || workflow?.capabilities.includes("broker_inspection"));
+    if (!usesProfiles && !spec?.parameters?.length) {
+      void handleTrialRun();
+      return;
     }
+    if (usesProfiles) void refreshTrialProfiles();
+    setDialog({ kind: "trial" });
+  };
+
+  let canvasBar: React.ReactNode = null;
+  if (workflow && previewProposal) {
+    canvasBar = (
+      <>
+        <span>预览 Agent 的修改，应用后才写入草稿</span>
+        <button type="button" className="btn btn-ghost sm" onClick={() => handleDiscardProposal(previewProposal.chatId)}>
+          放弃
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary sm"
+          disabled={busy}
+          onClick={() => handleApplyProposal(previewProposal.chatId, previewProposal.proposal)}
+        >
+          应用
+        </button>
+      </>
+    );
+  } else if (workflow && mode === "run") {
+    canvasBar = !runs.length ? (
+      <span>还没有运行记录。选择设备后点击「试跑」。</span>
+    ) : (
+      <>
+        <select
+          className="inp run-select"
+          aria-label="选择运行记录"
+          value={matchingRun?.run_id ?? ""}
+          onChange={(e) => e.target.value && void handleSelectRun(e.target.value)}
+        >
+          {!matchingRun && <option value="">选择一次运行</option>}
+          {runs.map((r) => (
+            <option key={r.run_id} value={r.run_id}>
+              {new Date(r.started_at * 1000).toLocaleString("zh-CN", { dateStyle: "short", timeStyle: "short" })} · v{r.workflow_version} · {runStatusLabel(r.status)}
+            </option>
+          ))}
+        </select>
+        {!matchingRun && <span>{activeRun?.manifest.workflow_version === workflow.version ? "这次运行用的是草稿的较早内容" : "这个版本没有运行记录"}</span>}
+        {problemStep && (
+          <button type="button" className="btn btn-ghost sm" onClick={() => selectStep(problemStep.index)}>
+            <Icon name="alert" size={13} /> 第 {problemStep.index + 1} 步未通过
+          </button>
+        )}
+      </>
+    );
+  } else if (workflow && !isDraft) {
+    canvasBar = <span>只读，创建草稿后可修改</span>;
+  } else if (workflow) {
+    const { errors, valid } = workflow.validation;
+    canvasBar = (
+      <>
+        <span>{workflow.parent_version != null ? `草稿，基于 v${workflow.parent_version}` : "草稿"}</span>
+        {changeCount > 0 ? (
+          <button type="button" className="linkish" onClick={() => openInspector("review")}>
+            {changeCount} 处改动
+          </button>
+        ) : (
+          <span>暂无改动</span>
+        )}
+        {unsavedCount > 0 && <span className="warn-text">{unsavedCount} 步未保存</span>}
+        {!valid && (
+          <details className="bar-errors">
+            <summary>{errors.length} 个校验错误</summary>
+            <ul>
+              {errors.map((text) => (
+                <li key={text}>{text}</li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </>
+    );
   }
 
   /* ---------------- render ---------------- */
@@ -1142,69 +1238,79 @@ export default function App() {
     <div className="app">
       <header className="appbar">
         <div className="appbar-left">
-          <div className="brand" title="Mobilerun Workflow Studio">
-            <span className="brand-mark" aria-hidden="true">M</span>
-            <span className="brand-name">Studio</span>
-          </div>
-          <span className="appbar-sep" aria-hidden="true" />
+          <span className="brand-mark" title="Mobilerun Workflow Studio" aria-hidden="true">M</span>
 
-          {/* Workflow switcher */}
-          <div className="menu-anchor">
+          <div className="menu-anchor wf-anchor">
             <button
               type="button"
               className="wf-switch"
-              aria-haspopup="listbox"
+              aria-haspopup="dialog"
               aria-expanded={openMenu === "workflows"}
-              onClick={() => setOpenMenu(openMenu === "workflows" ? null : "workflows")}
+              onClick={() => setOpenMenu("workflows")}
             >
-              <span className="wf-switch-name">{workflow?.name || currentListItem?.name || "选择工作流"}</span>
-              {workflow && <span className="wf-switch-id mono">{workflow.id}</span>}
+              <span className="wf-switch-name">{workflow?.name || "选择工作流"}</span>
               <Icon name="chevronDown" size={14} />
             </button>
             {openMenu === "workflows" && (
-              <div className="menu wf-menu" role="listbox">
+              <Menu className="wf-menu" role="dialog" label="切换工作流" onClose={closeMenu}>
                 <div className="wf-menu-search">
                   <Icon name="search" size={14} />
-                  <input autoFocus placeholder="搜索工作流" value={wfQuery} onChange={(e) => setWfQuery(e.target.value)} />
+                  <input
+                    name="workflow-search"
+                    aria-label="搜索工作流"
+                    placeholder="搜索"
+                    value={wfQuery}
+                    onChange={(e) => setWfQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing && filteredWorkflows[0]) void handleSelectWorkflow(filteredWorkflows[0].id);
+                    }}
+                  />
                 </div>
-                <div className="wf-menu-list">
-                  {filteredWorkflows.length === 0 && <div className="empty-inline">没有匹配的工作流</div>}
+                <div className="wf-menu-list" role="listbox" aria-label="工作流">
                   {filteredWorkflows.map((item) => (
                     <button
                       key={item.id}
                       type="button"
                       role="option"
                       aria-selected={item.id === selectedWfId}
-                      className={`wf-option${item.id === selectedWfId ? " on" : ""}`}
+                      className="wf-option"
                       onClick={() => handleSelectWorkflow(item.id)}
                     >
-                      <span className="wf-option-name">{item.name}</span>
-                      <span className="wf-option-meta">
-                        <span className="mono">{item.id}</span>
-                        <span>· {item.step_count} 步</span>
-                        {item.active_version != null && <span className="badge ok">线上 v{item.active_version}</span>}
-                        {item.has_draft && <span className="badge warn">有草稿</span>}
+                      <span className="wf-option-check">{item.id === selectedWfId && <Icon name="check" size={14} />}</span>
+                      <span className="wf-option-text">
+                        <span className="wf-option-name">{item.name}</span>
+                        <span className="muted-text">
+                          {item.id} · {item.step_count} 步{item.has_draft && " · 有草稿"}
+                          {item.active_version == null && " · 未发布"}
+                        </span>
                       </span>
                     </button>
                   ))}
                 </div>
+                {filteredWorkflows.length === 0 && <p className="menu-empty">没有匹配的工作流</p>}
+                <div className="menu-sep" />
                 <button
                   type="button"
-                  className="wf-menu-create"
+                  className="menu-item"
                   onClick={() => {
-                    setOpenMenu(null);
+                    closeMenu();
                     setDialog({ kind: "create" });
                   }}
                 >
                   <Icon name="plus" size={14} /> 新建工作流
                 </button>
-              </div>
+              </Menu>
             )}
           </div>
 
           {workflow && (
             <label className="version-select" title="切换版本">
-              <select value={workflow.version} onChange={(e) => loadWorkflowDetail(workflow.id, Number(e.target.value))}>
+              <select
+                aria-label="版本"
+                name="version"
+                value={workflow.version}
+                onChange={(e) => loadWorkflowDetail(workflow.id, Number(e.target.value)).catch((err) => notify("rose", String(err)))}
+              >
                 {workflow.versions
                   .slice()
                   .sort((a, b) => b.version - a.version)
@@ -1214,7 +1320,7 @@ export default function App() {
                     </option>
                   ))}
               </select>
-              <span className={`badge ${workflow.is_active ? "ok" : isDraft ? "warn" : "muted"}`}>
+              <span>
                 v{workflow.version} {workflow.is_active ? "线上" : isDraft ? "草稿" : "历史"}
               </span>
               <Icon name="chevronDown" size={12} />
@@ -1229,7 +1335,7 @@ export default function App() {
               value={mode}
               onChange={(m) => {
                 setMode(m);
-                if (m === "run") setInspectorTab("review");
+                if (m === "run") setInspectorTab("step");
               }}
               options={[
                 { value: "edit", label: "编排" },
@@ -1240,92 +1346,53 @@ export default function App() {
         </div>
 
         <div className="appbar-right">
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => {
-              void refreshSchedules();
-              setShowScheduleModal(true);
-            }}
-            title={schedulePaused ? "有计划处于熔断暂停" : schedulesPayload?.daemon.running ? "调度进程运行中" : "调度进程未运行"}
-          >
+          <button type="button" className="btn btn-plain" onClick={openSchedules} title={scheduleState} aria-label={`定时巡检，${scheduleState}`}>
+            <Icon name="clock" size={14} />
+            <span className="btn-label">定时巡检</span>
             <StatusDot tone={scheduleTone} />
-            定时巡检
           </button>
 
-          <span className="appbar-sep" aria-hidden="true" />
-
-          <label className={`device-select${selectedDevice ? "" : " empty"}`} title="试跑使用的设备">
-            <Icon name="phone" size={14} />
-            <select
-              value={selectedDevice}
-              onChange={(e) => setSelectedDevice(e.target.value)}
-              onMouseDown={() => void refreshDevices()}
-              aria-label="试跑设备"
-            >
-              {devices.length === 0 ? (
-                <option value="">未检测到设备</option>
-              ) : (
-                <>
-                  <option value="">选择设备</option>
-                  {devices.map((d) => (
-                    <option key={d.serial} value={d.serial}>
-                      {d.serial}
-                    </option>
-                  ))}
-                </>
-              )}
-            </select>
-            <Icon name="chevronDown" size={12} />
-          </label>
-
-          <span className="tip-wrap" title={trialBlockReason ?? ""}>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={!!trialBlockReason || busy}
-              onClick={() => {
-                const needsInput = Boolean(
-                  workflow?.trial_spec?.profile_source ||
-                    (workflow?.trial_spec?.parameters?.length ?? 0) > 0 ||
-                    workflow?.capabilities.includes("broker_inspection")
-                );
-                if (!needsInput) {
-                  void handleTrialRun();
-                  return;
-                }
-                if (workflow?.trial_spec?.profile_source || workflow?.capabilities.includes("broker_inspection")) {
-                  void refreshTrialProfiles();
-                }
-                setDialog({ kind: "trial" });
-              }}
-            >
-              {trialDevice ? (
-                <>
-                  <StatusDot tone="live" /> 试跑中
-                </>
-              ) : (
-                <>
-                  <Icon name="play" size={13} /> 试跑
-                </>
-              )}
-            </button>
-          </span>
+          <div className="run-group">
+            <label className="device-select" title="试跑使用的设备">
+              <Icon name="phone" size={14} />
+              <select
+                value={selectedDevice}
+                onChange={(e) => setSelectedDevice(e.target.value)}
+                onMouseDown={() => void refreshDevices()}
+                aria-label="试跑设备"
+                name="device"
+              >
+                <option value="">{devices.length ? "选择设备" : "未检测到设备"}</option>
+                {devices.map((d) => (
+                  <option key={d.serial} value={d.serial}>
+                    {d.serial}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <span title={trialBlockReason ?? undefined}>
+              <button type="button" className="btn btn-plain" disabled={!!trialBlockReason || busy} onClick={startTrial}>
+                {trialDevice ? <StatusDot tone="live" /> : <Icon name="play" size={13} />}
+                {trialDevice ? "试跑中" : "试跑"}
+              </button>
+            </span>
+          </div>
 
           {workflow &&
             (isDraft ? (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy || !workflow.validation.valid}
-                title={!workflow.validation.valid ? "校验未通过，无法发布" : "发布为线上版本"}
-                onClick={() => setDialog({ kind: "publish" })}
-              >
-                <Icon name="upload" size={14} /> 发布
-              </button>
+              <span title={!workflow.validation.valid ? "校验未通过，无法发布" : unsavedCount ? "先保存修改，再发布" : undefined}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busy || !workflow.validation.valid || unsavedCount > 0}
+                  onClick={() => setDialog({ kind: "publish" })}
+                >
+                  发布
+                </button>
+              </span>
             ) : (
               <button type="button" className="btn btn-primary" disabled={busy} onClick={handleCreateDraft}>
-                <Icon name="edit" size={14} /> 创建草稿
+                创建草稿
               </button>
             ))}
 
@@ -1334,61 +1401,57 @@ export default function App() {
               type="button"
               className="icon-btn"
               aria-label="更多操作"
+              title="更多操作"
               aria-haspopup="menu"
               aria-expanded={openMenu === "more"}
-              onClick={() => setOpenMenu(openMenu === "more" ? null : "more")}
+              onClick={() => setOpenMenu("more")}
             >
               <Icon name="more" />
             </button>
             {openMenu === "more" && (
-              <div className="menu menu-right" role="menu">
-                <button type="button" role="menuitem" disabled={!workflow} onClick={handleDryRun}>
-                  <Icon name="check" size={14} />
-                  <span>
-                    <strong>离线校验</strong>
-                    <span>不连接设备，检查定义是否有效</span>
-                  </span>
+              <Menu className="menu-right" label="更多操作" onClose={closeMenu}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="menu-item"
+                  disabled={!workflow}
+                  onClick={() => {
+                    closeMenu();
+                    setDialog({ kind: "settings" });
+                  }}
+                >
+                  <Icon name="sliders" size={14} /> 工作流设置…
+                </button>
+                <button type="button" role="menuitem" className="menu-item" disabled={!workflow} onClick={handleDryRun}>
+                  <Icon name="check" size={14} /> 离线校验
                 </button>
                 {isDraft && (
-                  <button type="button" role="menuitem" disabled={busy} onClick={handleCreateDraft}>
-                    <Icon name="copy" size={14} />
-                    <span>
-                      <strong>基于此版本新建草稿</strong>
-                      <span>复制当前草稿为新版本</span>
-                    </span>
+                  <button type="button" role="menuitem" className="menu-item" disabled={busy} onClick={handleCreateDraft}>
+                    <Icon name="copy" size={14} /> 复制为新草稿
                   </button>
                 )}
                 <button
                   type="button"
                   role="menuitem"
+                  className="menu-item"
                   disabled={rollbackCandidates.length === 0 || busy}
                   onClick={() => {
-                    setOpenMenu(null);
+                    closeMenu();
                     setRollbackTarget(rollbackCandidates[0]?.version ?? null);
                     setDialog({ kind: "rollback" });
                   }}
                 >
-                  <Icon name="rotate" size={14} />
-                  <span>
-                    <strong>回滚线上版本…</strong>
-                    <span>{rollbackCandidates.length ? "切回之前发布过的版本" : "没有可回滚的历史版本"}</span>
-                  </span>
+                  <Icon name="rotate" size={14} /> 回滚线上版本…
                 </button>
                 <div className="menu-sep" />
-                <button type="button" role="menuitem" onClick={copyCli}>
-                  <Icon name="terminal" size={14} />
-                  <span>
-                    <strong>{cliCopied ? "已复制" : "复制等效 CLI 命令"}</strong>
-                    <span className="mono menu-cli">{lastCli}</span>
-                  </span>
+                <button type="button" role="menuitem" className="menu-item" title={lastCli} onClick={copyCli}>
+                  <Icon name={cliCopied ? "check" : "terminal"} size={14} /> {cliCopied ? "已复制" : "复制等效命令"}
                 </button>
-              </div>
+              </Menu>
             )}
           </div>
         </div>
       </header>
-
-      {contextBar}
 
       <div className="stage" ref={stageRef}>
         <div
@@ -1396,14 +1459,21 @@ export default function App() {
           className={`main${rightCollapsed ? " right-collapsed" : ""}`}
           style={{ "--right-width": `${rightWidth}px` } as React.CSSProperties}
         >
-          <div className="canvas">
-            {workflow ? (
+          <main className="canvas">
+            {canvasBar && <div className="canvas-bar">{canvasBar}</div>}
+            {rightCollapsed && workflow && (
+              <button type="button" className="icon-btn canvas-panel-btn" title="显示面板" aria-label="显示面板" onClick={() => setRightCollapsed(false)}>
+                <Icon name="sidebar" />
+              </button>
+            )}
+            {workflow && flow ? (
               <ReactFlow
-                nodes={flowNodes}
-                edges={flowEdges}
+                nodes={flow.nodes}
+                edges={flow.edges}
                 nodeTypes={nodeTypes}
                 edgeTypes={edgeTypes}
                 nodeOrigin={NODE_ORIGIN}
+                ariaLabelConfig={CONTROL_LABELS}
                 panOnScroll
                 panOnScrollMode={PanOnScrollMode.Vertical}
                 zoomOnScroll={false}
@@ -1411,69 +1481,47 @@ export default function App() {
                 maxZoom={1.5}
                 nodesDraggable={false}
                 nodesConnectable={false}
-                onPaneClick={() => setInsertPopup(null)}
+                nodesFocusable={false}
+                edgesFocusable={false}
                 proOptions={{ hideAttribution: true }}
               >
-                <CanvasViewport
-                  workflowKey={`${workflow.id}:${workflow.version}`}
-                  contentWidth={displayedBranches?.length ? BRANCHED_WIDTH : STEP_WIDTH}
-                />
-                <FocusSelected index={selectedStepIndex} positions={positions} />
-                <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="#d4d4d8" />
+                <CanvasViewport workflowKey={`${workflow.id}:${workflow.version}`} left={flow.left} right={flow.right} />
+                <FocusSelected index={selectedStepIndex} positions={flow.positions} />
                 <Controls showInteractive={false} position="bottom-left" />
               </ReactFlow>
             ) : (
               <div className="empty-state">
-                <Icon name="layers" size={30} />
-                <p>{workflows.length ? "从顶部选择一个工作流" : "还没有工作流"}</p>
+                <p>{workflows.length ? "从左上角选择一个工作流" : "还没有工作流"}</p>
                 <button type="button" className="btn btn-primary" onClick={() => setDialog({ kind: "create" })}>
-                  <Icon name="plus" size={14} /> 新建工作流
+                  新建工作流
                 </button>
               </div>
             )}
-          </div>
+          </main>
 
-          {rightCollapsed ? (
-            <aside className="rail" aria-label="检查器（已收起）">
-              {(
-                [
-                  ["step", "sliders", "步骤"],
-                  ["agent", "sparkles", "Agent"],
-                  ["review", "layers", "审阅"],
-                ] as Array<[InspectorTab, IconName, string]>
-              ).map(([t, icon, label]) => (
-                <button
-                  key={t}
-                  type="button"
-                  className="icon-btn"
-                  title={label}
-                  aria-label={`打开${label}`}
-                  onClick={() => {
-                    setInspectorTab(t);
-                    setRightCollapsed(false);
-                  }}
-                >
-                  <Icon name={icon} />
-                </button>
-              ))}
-            </aside>
-          ) : (
+          {!rightCollapsed && (
             <aside className="inspector" aria-label="检查器">
               <div
                 className={`col-resizer${resizing === "right" ? " active" : ""}`}
                 role="separator"
                 aria-orientation="vertical"
-                aria-label="拖动调整面板宽度"
+                aria-label="调整面板宽度"
+                aria-valuenow={rightWidth}
+                aria-valuemin={MIN_RIGHT_WIDTH}
+                aria-valuemax={MAX_RIGHT_WIDTH}
+                tabIndex={0}
                 title="拖动调整宽度，拖到最右可收起；双击恢复默认"
                 onPointerDown={startRightResize}
                 onDoubleClick={() => setRightWidth(DEFAULT_RIGHT_WIDTH)}
+                onKeyDown={(e) => {
+                  const step = e.key === "ArrowLeft" ? 20 : e.key === "ArrowRight" ? -20 : 0;
+                  if (step) setRightWidth((w) => Math.max(MIN_RIGHT_WIDTH, Math.min(MAX_RIGHT_WIDTH, w + step)));
+                }}
               />
               <Inspector
                 workflow={workflow}
                 selectedStepIndex={selectedStepIndex}
                 diff={diff}
-                runs={runs}
-                activeRun={activeRun}
                 matchingRun={matchingRun}
                 tab={inspectorTab}
                 setTab={setInspectorTab}
@@ -1481,11 +1529,12 @@ export default function App() {
                 onSendAgentPrompt={handleSendAgentPrompt}
                 onApplyProposal={handleApplyProposal}
                 onDiscardProposal={handleDiscardProposal}
-                onPatchStep={handlePatch}
+                edits={edits}
+                onEditStep={handleEditStep}
+                onSaveEdits={handleSaveEdits}
+                onResetEdits={clearEdits}
                 onRequestDelete={(index) => setDialog({ kind: "deleteStep", index })}
                 onEditBranch={(index) => openBranchEditor(index, workflow?.nodes[index]?.action)}
-                onSelectRun={handleSelectRun}
-                onCreateDraft={handleCreateDraft}
                 onCollapse={() => setRightCollapsed(true)}
                 mode={mode}
                 busy={busy}
@@ -1509,67 +1558,69 @@ export default function App() {
           onCancelTrial={(id) => setDialog({ kind: "cancelTrial", id })}
           onClearLogs={() => setTrialLogs([])}
           onViewEvidence={async () => {
-            if (activeTrial?.workflow_id && activeTrial.run_id) {
+            if (!activeTrial?.workflow_id || !activeTrial.run_id) return;
+            try {
               if (activeTrial.workflow_id !== workflow?.id || activeTrial.version !== workflow?.version) {
                 setSelectedWfId(activeTrial.workflow_id);
                 await loadWorkflowDetail(activeTrial.workflow_id, activeTrial.version);
               }
               setActiveRun(await api.getRunDetail(activeTrial.workflow_id, activeTrial.run_id));
               setMode("run");
-              setInspectorTab("review");
-              setRightCollapsed(false);
+              openInspector("step");
+            } catch (err) {
+              notify("rose", err instanceof Error ? err.message : String(err));
             }
           }}
         />
       </div>
 
-      {/* Menu click-catcher */}
-      {openMenu && <div className="catcher" onMouseDown={() => setOpenMenu(null)} />}
-
-      {/* Insert step popover */}
       {insertPopup && (
-        <>
-          <div className="catcher" onMouseDown={() => setInsertPopup(null)} />
-          <div
-            className="menu insert-menu"
-            role="menu"
-            style={{
-              left: Math.min(window.innerWidth - 268, Math.max(12, insertPopup.x - 130)),
-              top: Math.min(window.innerHeight - 300, Math.max(60, insertPopup.y + 8)),
-            }}
-          >
-            <div className="menu-title">插入为第 {insertPopup.insertIndex + 1} 步</div>
-            {INSERT_OPTIONS.map((opt) => (
-              <button key={opt.kind} type="button" role="menuitem" onClick={() => handleInsertStep(insertPopup.insertIndex, opt.kind)}>
-                <Icon name={opt.icon} size={14} />
-                <span>
-                  <strong>{opt.title}</strong>
-                  <span>{opt.desc}</span>
-                </span>
-              </button>
-            ))}
-            <div className="menu-sep" />
+        <Menu
+          className="insert-menu"
+          label={`插入为第 ${insertPopup.insertIndex + 1} 步`}
+          style={{
+            left: Math.min(window.innerWidth - 252, Math.max(12, insertPopup.x - 120)),
+            top: Math.min(window.innerHeight - 260, Math.max(60, insertPopup.y + 8)),
+          }}
+          onClose={() => setInsertPopup(null)}
+        >
+          {INSERT_OPTIONS.map((opt) => (
             <button
+              key={opt.kind}
               type="button"
               role="menuitem"
-              disabled={!canInsertBranch(insertPopup.insertIndex)}
-              onClick={() => openBranchEditor(insertPopup.insertIndex)}
+              className="menu-item"
+              title={opt.desc}
+              onClick={() => handleInsertStep(insertPopup.insertIndex, opt.kind)}
             >
-              <Icon name="git" size={14} />
-              <span>
-                <strong>条件分支</strong>
-                <span>
-                  {canInsertBranch(insertPopup.insertIndex) ? "按控件是否存在走不同路径" : "后面至少需要两个步骤，且不能嵌套"}
-                </span>
-              </span>
+              <Icon name={opt.icon} size={14} /> {opt.title}
             </button>
-          </div>
-        </>
+          ))}
+          <div className="menu-sep" />
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            disabled={!canInsertBranch(insertPopup.insertIndex)}
+            onClick={() => openBranchEditor(insertPopup.insertIndex)}
+          >
+            <Icon name="branch" size={14} /> 条件分支
+          </button>
+          {!canInsertBranch(insertPopup.insertIndex) && <p className="menu-empty">分支后面至少要有两步，且不能嵌套</p>}
+        </Menu>
       )}
 
-      {/* Toast */}
+      {/* A popover sits in the top layer, so messages stay visible over an open dialog. */}
       {toast && (
-        <div className={`toast ${toast.tone}`} role="status" key={toast.id}>
+        <div
+          key={toast.id}
+          ref={(el) => {
+            if (el && !el.matches(":popover-open")) el.showPopover();
+          }}
+          popover="manual"
+          className={`toast ${toast.tone}`}
+          role={toast.tone === "danger" ? "alert" : "status"}
+        >
           <Icon name={toast.tone === "ok" ? "check" : "alert"} size={15} />
           <span>{toast.text}</span>
           <button type="button" aria-label="关闭提示" onClick={() => setToast(null)}>
@@ -1583,26 +1634,27 @@ export default function App() {
           steps={workflow.nodes}
           startingIndex={branchEditor.index + (branchEditor.action ? 1 : 0)}
           action={branchEditor.action}
-          packageName={String(workflow.entry_check.package ?? "")}
+          packageName={String(workflow.entry_check.package ?? workflow.nodes.find((n) => n.action_type === "start_app")?.action.package ?? "")}
           busy={busy}
           onSave={handleSaveBranch}
           onCancel={() => setBranchEditor(null)}
         />
       )}
 
-      <ScheduleModal
-        open={showScheduleModal}
-        payload={schedulesPayload}
-        loading={schedulesLoading}
-        error={schedulesError}
-        devices={devices}
-        workflows={workflows}
-        saving={savingSchedules}
-        onClose={() => setShowScheduleModal(false)}
-        onRefresh={() => void refreshSchedules()}
-        onSave={handleSaveSchedules}
-        onResume={handleResumeSchedule}
-      />
+      {showScheduleModal && (
+        <ScheduleModal
+          payload={schedulesPayload}
+          loading={schedulesLoading}
+          error={schedulesError}
+          devices={devices}
+          workflows={workflows}
+          saving={savingSchedules}
+          onClose={() => setShowScheduleModal(false)}
+          onRefresh={() => void refreshSchedules()}
+          onSave={handleSaveSchedules}
+          onResume={handleResumeSchedule}
+        />
+      )}
 
       {/* ---------- Dialogs ---------- */}
       {dialog?.kind === "trial" && workflow && (
@@ -1720,7 +1772,7 @@ export default function App() {
       {dialog?.kind === "deleteStep" && workflow && (
         <Dialog
           title={`删除第 ${dialog.index + 1} 步？`}
-          description={`「${workflow.nodes[dialog.index]?.title ?? ""}」将从草稿中移除。`}
+          description={`「${workflow.nodes[dialog.index] ? viewStep(workflow.nodes[dialog.index]).title : ""}」将从草稿中移除。`}
           onClose={() => setDialog(null)}
           footer={
             <>
@@ -1744,6 +1796,10 @@ export default function App() {
             </>
           }
         />
+      )}
+
+      {dialog?.kind === "settings" && workflow && (
+        <WorkflowSettings workflow={workflow} busy={busy} onPatch={handlePatch} onClose={() => setDialog(null)} />
       )}
 
       {dialog?.kind === "create" && (

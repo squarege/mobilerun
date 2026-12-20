@@ -1083,8 +1083,14 @@ class WorkflowControlPlane:
             ("entry_check", "入口检查"), ("completion_check", "完成检查"),
         ):
             before, after = redact(base_meta.get(field)), redact(target_meta.get(field))
-            if before != after:
-                summary_lines.append(f"{label}：{before!r} → {after!r}")
+            if before == after:
+                continue
+            if isinstance(before, dict) and isinstance(after, dict):
+                changed = [key for key in {**before, **after} if before.get(key) != after.get(key)]
+                detail = "，".join(f"{key} {before.get(key)!r} → {after.get(key)!r}" for key in changed)
+            else:
+                detail = f"{before!r} → {after!r}"
+            summary_lines.append(f"{label}：{detail}")
 
         return {
             "workflow_id": workflow_id,

@@ -998,7 +998,8 @@ def create_studio_app(
                 return FileResponse(candidate, media_type=media_type)
         index_html = ui_dir / "index.html"
         if index_html.is_file():
-            return FileResponse(index_html, media_type="text/html")
+            # Asset names change with every build, so a cached page would keep showing the old UI.
+            return FileResponse(index_html, media_type="text/html", headers={"Cache-Control": "no-cache"})
         return HTMLResponse(
             "<!doctype html><meta charset='utf-8'><h2>Mobilerun Studio 前端尚未构建</h2>"
             "<p>请在仓库根目录运行 <code>cd studio-ui &amp;&amp; npm install &amp;&amp; npm run build</code>。</p>",
