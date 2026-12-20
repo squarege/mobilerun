@@ -660,7 +660,7 @@ def schedule_status(ctx: click.Context, schedule_id: Optional[str], day_iso: Opt
 @click.argument("schedule_id")
 @click.option(
     "--stage",
-    type=click.Choice(["prewarm", "place", "cancel", "verify", "all"]),
+    type=click.Choice(["login", "prewarm", "place", "cancel", "verify", "all"]),
     default="all",
     show_default=True,
     help="Stage to run for staged_broker_inspection schedules.",

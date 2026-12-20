@@ -438,3 +438,43 @@ def test_studio_schedule_api_crud_and_human_gate_resume(tmp_path):
         )
         assert resumed.status_code == 200
         assert resumed.json()["state"]["paused_for_review"] is False
+
+
+def test_optional_login_stage_runs_first_and_records_failures(tmp_path):
+    profiles = tmp_path / "profiles.yaml"
+    profiles.write_text(
+        yaml.safe_dump({"brokers": {"broker_a": {"broker_name": "A"}, "broker_b": {"broker_name": "B"}}}),
+        encoding="utf-8",
+    )
+    raw = _sample_schedules_config(profiles, tmp_path / "push.py")
+    cfg_path = tmp_path / "schedules.yaml"
+    plain = save_schedules_config(cfg_path, raw)
+    assert "login" not in plain["schedules"][0]["stages"]  # opt-in, old configs unchanged
+
+    raw["schedules"][0]["stages"]["login"] = {}  # empty mapping = enabled with defaults
+    cfg = save_schedules_config(cfg_path, raw)
+    login = cfg["schedules"][0]["stages"]["login"]
+    assert (login["workflow_id"], login["time"], login["cutoff"]) == ("broker-morning-login", "08:30:00", "08:40:00")
+
+    tz = get_timezone("Asia/Shanghai")
+    runner = ScheduleRunner(tmp_path / "workflows", config_path=cfg_path,
+                            preflight_fn=AsyncMock(return_value=(True, [])))
+    assert compute_due_slots(cfg, runner.store, datetime(2026, 6, 11, 8, 31, tzinfo=tz)) == [
+        ("morning-check", "login")
+    ]
+
+    async def fake_run(workflow_id, *, params, trigger, **_):
+        assert (workflow_id, trigger["stage"]) == ("broker-morning-login", "login")
+        ok = params["broker_id"] == "broker_a"
+        return RunResult(status="MACRO_SUCCESS" if ok else "FAILED", failure_reason=None if ok else "x")
+
+    runner._run_single_workflow = fake_run  # type: ignore[method-assign]
+    late = asyncio.run(runner.run_schedule("morning-check", stage="login",
+                                           now_override=datetime(2026, 6, 11, 8, 31, tzinfo=tz)))
+    assert late["status"] == "WINDOW_MISSED"  # real clock is past that day's 08:40 cutoff
+    res = asyncio.run(runner.run_schedule("morning-check", stage="login", enforce_cutoff=False,
+                                          now_override=datetime(2026, 6, 11, 8, 31, tzinfo=tz)))
+    assert res["status"] == "PARTIAL_OR_FAILED" and res["alerts"] == ["B: FAILED (x)"]
+    batch = runner.store.read_batch("morning-check", "2026-06-11")
+    assert batch["brokers"]["broker_a"]["login"]["success"] is True
+    assert compute_due_slots(cfg, runner.store, datetime(2026, 6, 11, 8, 35, tzinfo=tz)) == []

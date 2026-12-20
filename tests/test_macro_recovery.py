@@ -421,3 +421,18 @@ def test_parse_payload_rejects_non_object_json():
 
     with pytest.raises(ValueError):
         ScopedRecoveryAgent._parse_payload("[1, 2, 3]")
+
+
+def test_missing_confirm_after_side_effect_is_unknown_not_blocked():
+    # 撤买 tapped, then the confirm dialog never shows: a cancel may be in flight.
+    expected = normalize_ui_state(_raw_state())
+    confirm = normalize_ui_state(_raw_state("确认撤单"))
+    player = MacroPlayer(delay_between_actions=0, state_timeout=0)
+    player.driver = FakeDriver([expected])
+    first, second = _tap(expected), _tap(confirm)
+    first["risk"] = second["risk"] = "high"
+
+    result = asyncio.run(player.replay_macro_result(_macro([first, second])))
+
+    assert result.status == "UNKNOWN_OUTCOME"
+    assert result.steps_completed == 1

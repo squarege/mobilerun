@@ -194,6 +194,12 @@ def _normalize_element(element: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     if not any(value is not None and value != "" for value in node.values()):
         return None
+    # Checkable controls only: the formatter flattens isChecked into checkedState.
+    checked = _first_present(element, "isChecked", "checked")
+    if checked is None and element.get("checkedState"):
+        checked = element["checkedState"] == "isChecked=True"
+    if checked is not None:
+        node["checked"] = _normalize_bool(checked)
     return node
 
 

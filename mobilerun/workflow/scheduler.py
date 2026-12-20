@@ -353,13 +353,28 @@ def validate_schedules_config(raw: Any) -> dict[str, Any]:
                 raise ValueError(
                     f"Schedule {sid}: cancel.prewarm_time must be earlier than cancel.time"
                 )
-            for stage_name, stage_cfg in (("place", place), ("cancel", cancel), ("verify", verify)):
+            stages = {"place": place, "cancel": cancel, "verify": verify}
+            # Optional Stage 0: log every broker in (keep-online 3h) so later stages switch without a password.
+            login_raw = stages_raw.get("login")
+            if isinstance(login_raw, dict):
+                login = {
+                    "time": format_hms(login_raw.get("time") or "08:30:00"),
+                    # Never let a slow login pass delay Stage 1.
+                    "cutoff": format_hms(login_raw.get("cutoff") or place["time"]),
+                    "workflow_id": str(login_raw.get("workflow_id") or "broker-morning-login").strip(),
+                    "on_divergence": str(login_raw.get("on_divergence") or "stop").strip(),
+                    "per_broker_timeout_s": max(15, int(login_raw.get("per_broker_timeout_s", 60))),
+                }
+                if not parse_hms(login["time"]) < parse_hms(login["cutoff"]) <= parse_hms(place["time"]):
+                    raise ValueError(f"Schedule {sid}: need login.time < login.cutoff <= place.time")
+                stages = {"login": login, **stages}
+            for stage_name, stage_cfg in stages.items():
                 if stage_cfg["on_divergence"] not in {"stop", "recover"}:
                     raise ValueError(
                         f"Schedule {sid}.{stage_name}: invalid on_divergence {stage_cfg['on_divergence']!r}"
                     )
             normalized["brokers"] = list(dict.fromkeys(brokers))
-            normalized["stages"] = {"place": place, "cancel": cancel, "verify": verify}
+            normalized["stages"] = stages
         else:
             normalized["time"] = format_hms(item.get("time") or "10:00:00")
             jobs_raw = item.get("jobs") or []
@@ -1071,12 +1086,16 @@ class ScheduleRunner:
                 allow_draft=effective_allow_draft,
             )
 
-        if stage not in {"prewarm", "place", "cancel", "verify", "all"}:
+        if stage not in {"login", "prewarm", "place", "cancel", "verify", "all"}:
             raise ValueError(f"Unsupported stage: {stage!r}")
+        if stage == "login" and "login" not in schedule["stages"]:
+            raise ValueError(f"Schedule {schedule_id} has no login stage configured")
 
         if stage == "all":
             results = {}
-            for sub in ("place", "cancel", "verify"):
+            for sub in ("login", "place", "cancel", "verify"):
+                if sub not in schedule["stages"]:
+                    continue
                 results[sub] = await self.run_schedule(
                     schedule_id,
                     stage=sub,
@@ -1331,7 +1350,7 @@ class ScheduleRunner:
             and recent_prewarm.get("status") == "SUCCESS"
             and (time.time() - float(recent_prewarm.get("finished_at") or 0)) < 240
         )
-        warm_pkg = _workflow_package(self.registry, wf_id) if stage in {"cancel", "verify"} else None
+        warm_pkg = _workflow_package(self.registry, wf_id) if stage in {"login", "cancel", "verify"} else None
         ok, pf_notes = await self._preflight_fn(
             device,
             run_doctor=bool(preflight_cfg.get("doctor", True)) and not prewarm_fresh,
@@ -1354,6 +1373,19 @@ class ScheduleRunner:
             )
             return {"status": "PREFLIGHT_FAILED", "stage": stage, "reason": reason}
 
+        if stage == "login":
+            return await self._exec_login_stage(
+                schedule=schedule,
+                stage_cfg=stage_cfg,
+                batch=batch,
+                broker_ids=broker_ids,
+                profiles=profiles,
+                day_iso=day_iso,
+                device=device,
+                cutoff_dt=cutoff_dt,
+                allow_draft=allow_draft,
+                notifier=notifier,
+            )
         if stage == "place":
             return await self._exec_place_stage(
                 schedule=schedule,
@@ -1392,6 +1424,88 @@ class ScheduleRunner:
             allow_draft=allow_draft,
             notifier=notifier,
         )
+
+    async def _exec_login_stage(
+        self,
+        *,
+        schedule: dict[str, Any],
+        stage_cfg: dict[str, Any],
+        batch: dict[str, Any],
+        broker_ids: list[str],
+        profiles: dict[str, dict[str, Any]],
+        day_iso: str,
+        device: str,
+        cutoff_dt: Optional[datetime],
+        allow_draft: bool,
+        notifier: ExternalNotifier,
+    ) -> dict[str, Any]:
+        # Session-only, no trade side effect: a failed login is alerted and the
+        # later stages still fall back to password login for that broker.
+        sid = schedule["id"]
+        timeout_s = int(stage_cfg.get("per_broker_timeout_s", 60))
+        started_at = time.time()
+        alerts: list[str] = []
+        for bid in broker_ids:
+            bname = batch["brokers"][bid]["broker_name"]
+            profile = profiles.get(bid)
+            if cutoff_dt is not None and datetime.now(cutoff_dt.tzinfo) >= cutoff_dt:
+                rec = {"status": "WINDOW_MISSED", "success": False,
+                       "failure_reason": f"达到预登录截止时间 {stage_cfg.get('cutoff')}，未登录"}
+            elif not profile:
+                rec = {"status": "FAILED", "success": False, "failure_reason": f"broker profile not found: {bid}"}
+            else:
+                logger.info("🔑 [Stage 0 预登录] 开始 %s (%s)", bname, bid)
+                try:
+                    res = await self._run_single_workflow(
+                        stage_cfg["workflow_id"],
+                        device=device,
+                        params={**profile, "broker_id": bid},
+                        on_divergence=stage_cfg.get("on_divergence", "stop"),
+                        allow_draft=allow_draft,
+                        timeout_s=timeout_s,
+                        trigger={"type": "schedule", "schedule_id": sid, "stage": "login", "date": day_iso},
+                    )
+                    rec = {
+                        "status": res.status,
+                        "success": res.success,
+                        "run_id": res.details.get("run_id"),
+                        "run_dir": res.details.get("run_dir"),
+                        "failure_reason": res.failure_reason,
+                    }
+                except asyncio.TimeoutError:
+                    rec = {"status": "TIMEOUT", "success": False, "failure_reason": f"预登录超时 ({timeout_s}s)"}
+                except Exception as exc:
+                    rec = {"status": "FAILED", "success": False, "failure_reason": f"{type(exc).__name__}: {exc}"}
+            rec["finished_at"] = time.time()
+            batch["brokers"][bid]["login"] = rec
+            self.store.write_batch(sid, day_iso, batch)
+            if not rec["success"]:
+                alerts.append(f"{bname}: {rec['status']} ({rec.get('failure_reason') or '无详情'})")
+
+        stage_status = "SUCCESS" if not alerts else "PARTIAL_OR_FAILED"
+        elapsed = round(time.time() - started_at, 1)
+        batch["stages"]["login"] = {
+            "status": stage_status,
+            "started_at": started_at,
+            "finished_at": time.time(),
+            "elapsed_s": elapsed,
+            "alerts": alerts,
+        }
+        self.store.write_batch(sid, day_iso, batch)
+        self.store.update_schedule_state(
+            sid,
+            lambda e: e.setdefault("completed_slots", {}).__setitem__(
+                f"{day_iso}:login", {"status": stage_status, "finished_at": time.time()}
+            ),
+        )
+        if alerts:
+            await notifier.send(
+                message="⚠️ 早盘 Stage 0（预登录）部分券商未登录，后续阶段将回退为输密码登录：\n"
+                + "\n".join(f"- {a}" for a in alerts),
+                alert=True,
+                preview_dir=self._preview_dir(sid, day_iso),
+            )
+        return {"status": stage_status, "stage": "login", "date": day_iso, "elapsed_s": elapsed, "alerts": alerts}
 
     async def _exec_place_stage(
         self,
@@ -2092,6 +2206,15 @@ def compute_due_slots(
 
         stages = sched["stages"]
         if not paused:
+            # 0. Optional pre-login, any time before Stage 1 starts
+            login_cfg = stages.get("login")
+            if login_cfg and f"{day_iso}:login" not in completed:
+                login_dt = datetime.combine(day, parse_hms(login_cfg["time"]), tzinfo=tz)
+                login_cut = datetime.combine(day, parse_hms(login_cfg["cutoff"]), tzinfo=tz)
+                if login_dt <= now < login_cut:
+                    due.append((sid, "login"))
+                    continue
+
             # 1. Prewarm before Stage 2 cancel
             prewarm_str = stages["cancel"].get("prewarm_time")
             if prewarm_str and f"{day_iso}:prewarm" not in completed:

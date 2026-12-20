@@ -224,3 +224,80 @@ def test_edge_sitting_broker_card_is_nudged_before_tap(tmp_path):
     assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is True
     driver.swipe.assert_awaited_once()
     assert driver.tap.await_count == 2
+
+
+def test_session_switches_in_place_from_trade_subpage(tmp_path):
+    # On a 撤单 page the title-bar switcher is used, so the bottom 交易 tab is never tapped.
+    cancel_page = {"nodes": [_node("Other Broker", 100, PREFIX + "page_title_view"),
+                             _node("", 100, PREFIX + "right_arrow_image"),
+                             _node("交易", 2200, PREFIX + "title")]}
+    sheet = {"nodes": [_node("Example Broker", 600, PREFIX + "wt_multi_data_item_qs_name")]}
+    switched = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
+    player, driver = _player(tmp_path, [cancel_page, sheet, switched])
+    action = {"broker_name": "Example Broker", "session_ready_seconds": 1,
+              "session_poll_seconds": 0, "settle_seconds": 0,
+              "login_poll_seconds": 0, "login_settle_polls": 1}
+
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is True
+    assert [c.args for c in driver.tap.await_args_list] == [(105, 120), (105, 620)]
+
+
+def test_login_focuses_field_and_ticks_keep_online_before_typing(tmp_path):
+    # Real sheet opens unfocused; the keyboard panel (with the keep-online box) shows after a tap.
+    field = _node("请输入交易密码", 300, PREFIX + "weituo_edit_trade_password")
+    login = {"nodes": [_node("Example Broker", 100, PREFIX + "qs_name"), field]}
+    keyboard = {"nodes": [field, {**_node("", 1700, PREFIX + "checked_tv"), "checked": False},
+                          _node("保持在线3小时", 1700, PREFIX + "rtv_keeplogin_tips"),
+                          _node("登录", 2000, PREFIX + "keyboard_key_imeaction")]}
+    login_btn = {"nodes": [_node("登录", 400, PREFIX + "weituo_btn_login")]}
+    logged_in = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
+    player, driver = _player(tmp_path, [login, keyboard, login_btn, logged_in])
+    stub = AsyncMock(return_value="000000")
+    player.resolve_secret = stub
+    action = {"broker_name": "Example Broker", "secret_id": "s", "session_ready_seconds": 1,
+              "session_poll_seconds": 0, "settle_seconds": 0, "login_settle_seconds": 0,
+              "login_poll_seconds": 0, "login_settle_polls": 1, "login_dialog_retries": 0}
+
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is True
+    taps = [c.args for c in driver.tap.await_args_list]
+    assert taps[:2] == [(105, 320), (105, 1720)]  # focus field, then keep-online box, then type
+    driver.input_text.assert_awaited_once()
+
+
+def test_cancel_polls_until_cancel_bar_renders(tmp_path):
+    header = _node("状态", 400)
+    loading = {"nodes": [header]}
+    ready = {"nodes": [header, _node("撤买", 650, PREFIX + "che_buy_tv")]}
+    player, driver = _player(tmp_path, [loading, ready])
+    action = {"action_type": "cancel_active_order", "allowed_cancel_texts": "撤买",
+              "cancel_target_text": "撤买", "allow_missing_history_boundary": True,
+              "target_ready_seconds": 3, "settle_seconds": 0}
+
+    assert asyncio.run(player.replay_action(action)) is True
+    assert [c.args for c in driver.tap.await_args_list] == [(105, 670)]
+
+
+def test_checkable_nodes_keep_checked_state():
+    from mobilerun.macro.state import normalize_ui_state
+
+    state = normalize_ui_state({"elements": [
+        {"resourceId": "a", "checkedState": "isChecked=False"},
+        {"resourceId": "b", "checkedState": ""},
+    ]})
+    assert [n.get("checked") for n in state["nodes"]] == [False, None]
+
+
+def test_cancel_dismisses_dialog_naming_previous_broker(tmp_path):
+    # Stale list after an in-place switch: 撤买 opens A's dialog while we are on B.
+    header = _node("状态", 400)
+    listed = {"nodes": [header, _node("撤买", 650, PREFIX + "che_buy_tv")]}
+    stale_dialog = {"nodes": [_node("A证券**1111", 1133, PREFIX + "account_tv"),
+                              _node("取消", 1400, PREFIX + "cancel_btn")]}
+    right_dialog = {"nodes": [_node("B证券**2222", 1133, PREFIX + "account_tv")]}
+    player, driver = _player(tmp_path, [listed, stale_dialog, listed, right_dialog])
+    action = {"action_type": "cancel_active_order", "allowed_cancel_texts": "撤买",
+              "cancel_target_text": "撤买", "allow_missing_history_boundary": True,
+              "expected_account_text": "B证券", "settle_seconds": 0}
+
+    assert asyncio.run(player.replay_action(action)) is True
+    assert [c.args for c in driver.tap.await_args_list] == [(105, 670), (105, 1420), (105, 670)]

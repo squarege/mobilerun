@@ -481,6 +481,7 @@ class WorkflowRegistry:
             player = MacroPlayer(
                 device_serial=device_serial,
                 action_set=action_set,
+                delay_between_actions=float(policy.get("delay_between_actions", 1.0)),
                 on_mismatch=on_divergence or policy.get("on_divergence", "stop"),
                 provider=provider,
                 model=model,

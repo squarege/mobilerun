@@ -54,6 +54,30 @@ npm --prefix studio-ui run build
 
 JSON 工作流在 `actions` 中使用 `action_type: "if_else"`，配置 `condition.package`、`condition.page_anchor` 和 `condition.selector`。用 `else_step_id` 标记否则路径的起点，用 `join_step_id` 标记汇合点。条件之后到否则入口之前的步骤属于满足路径，否则入口到汇合前的步骤属于否则路径。否则入口等于汇合点时，否则路径直接汇合。两条路径都按原有步骤规则执行。首版支持依次出现的向前分支和汇合。
 
+## 多台电脑开发
+
+代码走公开仓库。`config.yaml`、`config/` 和 `workflows/` 的工作流定义走另一个**私有**仓库，由 `scripts/private_sync.sh` 同步，文件位置不变。交易密码 `config/credentials.yaml` 两边都不进，每台电脑手动拷贝一次。
+
+第一台电脑先建一个空的私有仓库，再执行：
+
+```bash
+scripts/private_sync.sh init git@github.com:<you>/<private-repo>.git
+```
+
+新电脑：
+
+```bash
+git clone -b <branch> git@github.com:<you>/mobilerun.git && cd mobilerun
+git config core.hooksPath .githooks
+scripts/private_sync.sh init git@github.com:<you>/<private-repo>.git   # 在首次运行 mobilerun 之前执行
+uv sync --locked
+# 用隔空投送、scp 或密码管理器拷贝 config/credentials.yaml，再 chmod 600
+```
+
+日常换电脑前后各执行一次 `scripts/private_sync.sh`（提交本地改动、拉取、推送）。两台电脑改了同一个文件时会停下，不覆盖任何一边。脚本发现私有仓库可被公开访问时拒绝同步。
+
+**只在一台电脑上运行 `mobilerun workflow scheduler`。** 当天已完成的阶段只记录在本机，两台同时运行会重复下单。打开 Studio 不会启动定时任务。
+
 ## 1. 首次探索
 
 ```bash
@@ -89,6 +113,21 @@ mobilerun workflow runs order-search
 ```
 
 可以由 cron、CI 或外部调度系统调用 `workflow run`。当前命令本身不内置常驻调度器，避免把设备调度和测试平台强耦合。
+
+### 券商分阶段巡检与预登录
+
+`kind: staged_broker_inspection` 的定时任务按 `brokers` 列表逐家执行各阶段，列表可配置任意家券商；每家券商单独留一次运行记录，一家失败不影响其余券商。`stages.login` 为可选的预登录阶段，须早于 `place.time`。`cutoff` 默认等于 `place.time`，到点后剩余券商不再登录，避免拖慢下单阶段；写 `login: {}` 即按默认值启用。该阶段逐家登录，登录前勾选「保持在线3小时」，之后各阶段切换券商时不必再输密码。某家预登录失败会发告警，后续阶段仍会对该家输密码登录。不配置 `login` 时行为不变。
+
+```yaml
+stages:
+  login: {time: '08:30:00', workflow_id: broker-morning-login, per_broker_timeout_s: 60}
+```
+
+```bash
+mobilerun workflow schedule run <schedule-id> --stage login --brokers nanjing,csc
+```
+
+`ensure_broker_session` 在已带券商标题栏的交易子页（如撤单页）上，直接点标题切换券商，不再先回「交易」首页，所以撤完一家后仍停在撤单页，接着撤下一家。工作流的 `policy.delay_between_actions` 是步骤间的固定间隔，默认 1 秒。`cancel_active_order` 的 `target_ready_seconds` 会轮询，直到撤单按钮出现（上限 10 秒），可以代替撤单前的固定等待。确认撤单步骤在 `pre_state.nodes` 中声明确认按钮后，会等弹窗出现再点击。刚切换券商时，页面可能还显示上一家的委托列表。去掉撤单前的固定等待时，应给 `cancel_active_order` 配置 `expected_account_text: "{{broker_name}}"`：点「撤买」后先核对确认弹窗上的证券账户，若是别家账户就点「取消」（此时尚未提交撤单），重新读取列表，最多重试 3 次。等不到弹窗则停止。
 
 ### 券商业务状态待核对
 

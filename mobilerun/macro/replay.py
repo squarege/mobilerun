@@ -8,6 +8,7 @@ that were generated during MobileAgent trajectory recording.
 import asyncio
 import json
 import logging
+import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -170,6 +171,7 @@ class MacroPlayer:
             return
         try:
             awake = False
+            power_dump = ""
             try:
                 power_dump = await device.shell("dumpsys power")
                 awake = (
@@ -184,7 +186,10 @@ class MacroPlayer:
                 logger.info(f"😴 Device {self.device_serial} screen is off; waking it up")
                 await device.shell("input keyevent KEYCODE_WAKEUP")
             # Pin stay-awake for the rest of the run (effective while on USB power).
-            await device.shell("svc power stayon true")
+            # `svc` boots a JVM (~0.9s); skip it when AC|USB|wireless (7, what it sets) are already on.
+            setting = re.search(r"mStayOnWhilePluggedInSetting=(\d+)", power_dump)
+            if not setting or int(setting.group(1)) & 7 != 7:
+                await device.shell("svc power stayon true")
         except Exception:
             logger.debug("Screen wake/stay-awake failed", exc_info=True)
 
@@ -719,7 +724,8 @@ class MacroPlayer:
                         status = "UNKNOWN_OUTCOME" if side_effect_executed else "BLOCKED"
                         return self._failed_result(result, offset, verdict.reason, status=status)
                 if self._is_high_risk(action):
-                    return self._failed_result(result, offset, self.last_divergence["reason"], status="BLOCKED")
+                    status = "UNKNOWN_OUTCOME" if side_effect_executed else "BLOCKED"
+                    return self._failed_result(result, offset, self.last_divergence["reason"], status=status)
 
                 if self.on_mismatch == "agent":
                     logger.warning("🤖 Handing off to agent after macro divergence")

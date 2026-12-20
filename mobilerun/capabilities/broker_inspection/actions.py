@@ -30,21 +30,26 @@ def _status_matches(text: str, candidate: str, mode: str) -> bool:
     return re.fullmatch(pattern, normalized_text) is not None
 
 
+# 券商行：已添加账户列表（wt_multi_data_item_qs_name / txt_qsname；查询页的切换弹层用
+# item_yybname）和全页券商选择列表（tv_wt_qs_list_item_label_title / sales_item_text，
+# 当天未登录过券商时点交易弹出）。
+_BROKER_ROW_IDS = frozenset(
+    {
+        "com.hexin.plat.android:id/wt_multi_data_item_qs_name",
+        "com.hexin.plat.android:id/txt_qsname",
+        "com.hexin.plat.android:id/item_yybname",
+        "com.hexin.plat.android:id/tv_wt_qs_list_item_label_title",
+        "com.hexin.plat.android:id/sales_item_text",
+    }
+)
+
+
 def _broker_nodes(state: Dict[str, Any], broker_name: str) -> list[Dict[str, Any]]:
-    # 两种券商行：已添加账户列表（wt_multi_data_item_qs_name / txt_qsname）
-    # 和全页券商选择列表（tv_wt_qs_list_item_label_title / sales_item_text，
-    # 当天未登录过券商时点交易弹出）。
     return [
         node
         for node in state.get("nodes", [])
         if str(node.get("text") or "").strip() == broker_name
-        and node.get("resource_id")
-        in {
-            "com.hexin.plat.android:id/wt_multi_data_item_qs_name",
-            "com.hexin.plat.android:id/txt_qsname",
-            "com.hexin.plat.android:id/tv_wt_qs_list_item_label_title",
-            "com.hexin.plat.android:id/sales_item_text",
-        }
+        and node.get("resource_id") in _BROKER_ROW_IDS
     ]
 
 
@@ -218,7 +223,13 @@ async def ensure_broker_session(ctx, driver, action, current_state) -> bool:
                 and str(node.get("text") or "").strip() == "交易"
             ),
         )
-        if len(transaction_nodes) == 1:
+        # A broker trade sub-page (e.g. 撤单) already carries the title-bar
+        # switcher; switching there keeps that sub-page open for the next broker.
+        in_place_switch = bool(
+            nodes_with(current, lambda node: node.get("resource_id") == "com.hexin.plat.android:id/page_title_view")
+            and nodes_with(current, lambda node: node.get("resource_id") == "com.hexin.plat.android:id/right_arrow_image")
+        )
+        if len(transaction_nodes) == 1 and not in_place_switch:
             bounds = transaction_nodes[0].get("bounds") or {}
             await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
             await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
@@ -266,16 +277,7 @@ async def ensure_broker_session(ctx, driver, action, current_state) -> bool:
     while not broker_nodes and scroll_attempts < max_scrolls:
         # Never scroll a feed, splash screen or system dialog as though
         # it were the broker list. Require a visible broker-card resource.
-        if not any(
-            node.get("resource_id")
-            in {
-                "com.hexin.plat.android:id/wt_multi_data_item_qs_name",
-                "com.hexin.plat.android:id/txt_qsname",
-                "com.hexin.plat.android:id/tv_wt_qs_list_item_label_title",
-                "com.hexin.plat.android:id/sales_item_text",
-            }
-            for node in current.get("nodes", [])
-        ):
+        if not any(node.get("resource_id") in _BROKER_ROW_IDS for node in current.get("nodes", [])):
             logger.warning("🔍 broker search: no recognizable list rows; stopping")
             break
         container = _scroll_container_bounds(current)
@@ -394,9 +396,41 @@ async def ensure_broker_session(ctx, driver, action, current_state) -> bool:
             ),
         )
 
+    keep_login_ticked = False
     if password_nodes:
         login_required = True
         secret_id = action.get("secret_id")
+        # The sheet can open unfocused (no keyboard): typing would go nowhere and the
+        # keep-online box (part of the keyboard panel) would be missing. Focus first.
+        field = nodes_with(
+            current,
+            lambda node: node.get("resource_id") == "com.hexin.plat.android:id/weituo_edit_trade_password",
+        )
+        if len(field) == 1:
+            bounds = field[0].get("bounds") or {}
+            await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
+            for _ in range(8):
+                await asyncio.sleep(0.25)
+                current = await state()
+                if nodes_with(
+                    current,
+                    lambda node: node.get("resource_id") == "com.hexin.plat.android:id/keyboard_key_imeaction",
+                ):
+                    break
+        # Keep the session online (3h) so later stages switch brokers without a password.
+        unchecked = nodes_with(
+            current,
+            lambda node: node.get("resource_id") == "com.hexin.plat.android:id/checked_tv"
+            and node.get("checked") is False,
+        )
+        if len(unchecked) == 1 and nodes_with(
+            current,
+            lambda node: node.get("resource_id") == "com.hexin.plat.android:id/rtv_keeplogin_tips",
+        ):
+            bounds = unchecked[0].get("bounds") or {}
+            await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
+            keep_login_ticked = True
+            await asyncio.sleep(0.3)
 
         async def submit_login() -> Optional[Dict[str, Any]]:
             """Type the secret and tap the single visible login control."""
@@ -489,6 +523,7 @@ async def ensure_broker_session(ctx, driver, action, current_state) -> bool:
         broker_name=broker_name,
         selected=logged_in,
         login_required=login_required,
+        keep_login_ticked=keep_login_ticked,
     )
     return logged_in
 
@@ -852,6 +887,18 @@ async def dismiss_new_share_popup(player, driver, action, current_state):
     return True
 
 
+async def _confirm_dialog_account(player) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Broker name on the cancel-confirm dialog ("示例证券**1234" -> "示例证券"), polled up to 5 s."""
+    state = None
+    for _ in range(25):
+        state = await player.get_current_state_snapshot()
+        accounts = [n for n in state.get("nodes", []) if n.get("resource_id") == "com.hexin.plat.android:id/account_tv"]
+        if len(accounts) == 1:
+            return str(accounts[0].get("text") or "").split("*")[0].strip(), state
+        await asyncio.sleep(0.2)
+    return None, state
+
+
 async def cancel_active_order(player, driver, action, current_state):
     # Only cancel in the active section. A history header bounds the
     # search; multiple or zero current orders are refused rather
@@ -864,8 +911,18 @@ async def cancel_active_order(player, driver, action, current_state):
     # and "not on the list page" still raise; only a genuinely empty
     # active section on the cancel page short-circuits.
     state = current_state or await player.get_current_state_snapshot()
-    candidates, page_ok = _active_cancel_candidates(state, action)
-    if len(candidates) == 1:
+    ready_seconds = min(10.0, max(0.0, float(action.get("target_ready_seconds", 0))))
+    expected_account = str(action.get("expected_account_text") or "").strip()
+    for _ in range(3):
+        candidates, page_ok = _active_cancel_candidates(state, action)
+        # Poll instead of a fixed wait: the cancel bar only renders once the list holds a cancellable order.
+        deadline = time.monotonic() + ready_seconds
+        while not candidates and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+            state = await player.get_current_state_snapshot()
+            candidates, page_ok = _active_cancel_candidates(state, action)
+        if len(candidates) != 1:
+            break
         target = candidates[0]
         bounds = target["bounds"]
         player.journal.append(
@@ -879,7 +936,29 @@ async def cancel_active_order(player, driver, action, current_state):
         if result is False:
             return False
         await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
-        return True
+        if not expected_account:
+            return True
+        # Right after an in-place broker switch the list can still be the previous
+        # broker's. The confirm dialog names the real account; nothing is sent until 确认撤单.
+        account, dialog = await _confirm_dialog_account(player)
+        if account == expected_account:
+            return True
+        player.journal.append(
+            "cancel_account_mismatch", expected=expected_account, observed=account
+        )
+        cancel_buttons = [
+            n for n in (dialog or {}).get("nodes", []) if n.get("resource_id") == "com.hexin.plat.android:id/cancel_btn"
+        ]
+        if account is None or len(cancel_buttons) != 1:
+            return False
+        logger.warning("🛑 Cancel dialog shows %s, expected %s; dismissing and re-reading the list",
+                       account, expected_account)
+        bounds = cancel_buttons[0].get("bounds") or {}
+        await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
+        await asyncio.sleep(1.0)
+        state = await player.get_current_state_snapshot()
+    else:
+        raise ValueError("cancel dialog kept naming another account")
     if (
         not candidates
         and page_ok
