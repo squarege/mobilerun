@@ -29,6 +29,8 @@ _TOKEN_PATTERNS = (
 )
 _LOCAL_PATH = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+(?:/|\b)")
 _DEVICE_SERIAL = re.compile(r"\bemulator-\d+\b")
+# App-masked account tail; 1234 and repeated digits (1111) are accepted as fake samples.
+_MASKED_ACCOUNT = re.compile(r"\*{2,}(?!1234|(\d)\1{3})\d{4}(?!\d)")
 _PLACEHOLDER = re.compile(
     r"^(?:null|none|false|true|stub|test|dummy|example|redacted|"
     r"your[-_]|<|\$\{|%|CHANGE_ME|changeme)",
@@ -58,6 +60,8 @@ def check_path(path: str) -> list[str]:
         "repair_proposal.json",
         "schedules.yaml",
         "broker_profiles.yaml",
+        "credentials.yaml",
+        "config.yaml",
         "push_pic.py",
     }:
         violations.append("generated workflow/runtime artifacts or local configs must not be committed")
@@ -80,6 +84,8 @@ def check_text(path: str, text: str) -> list[str]:
         violations.append("contains a local absolute user path")
     if _DEVICE_SERIAL.search(text):
         violations.append("contains a device-specific emulator serial")
+    if _MASKED_ACCOUNT.search(text):
+        violations.append("contains a masked real account number")
 
     for pattern in _TOKEN_PATTERNS:
         if pattern.search(text):

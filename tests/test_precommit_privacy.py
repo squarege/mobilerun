@@ -44,3 +44,11 @@ def test_local_paths_and_device_serials_are_rejected():
         "notes.md", local_path + " on " + serial
     )
     assert len(violations) == 2
+
+
+def test_masked_account_tail_and_local_configs_are_rejected():
+    checker = _checker()
+    assert checker.check_text("a.py", "Broker" + "**" + "5678")
+    assert checker.check_text("a.py", "Broker**1234 Broker**1111") == []
+    assert checker.check_path("config/credentials.yaml")
+    assert checker.check_path("config.yaml")
