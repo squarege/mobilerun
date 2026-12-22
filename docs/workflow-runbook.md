@@ -32,7 +32,7 @@ uv run --locked mobilerun workflow studio --host 127.0.0.1 --port 8765
 ```
 
 1. 在沙箱内请求 `http://127.0.0.1:8765/api/health`，确认 `ok`、`auth_required` 和 `ui_built` 都为 `true`。
-2. 在私有端口转发页面打开 Studio。转发地址如果有路径前缀，以 `/` 结尾再拼接 `?token=…`。确认工作流列表和画布都能加载。
+2. 在私有端口转发页面打开 Studio。转发地址如果有路径前缀，以 `/` 结尾再拼接 `?token=…`。确认左侧的工作流列表和中间的步骤都能加载。
 3. 新建一份临时草稿，修改一个节点并刷新页面，确认改动已保存。已发布版本从所选版本新建草稿后再编辑。页面报「当前 Studio 为只读预览」时，检查启动入口是否额外包了只读代理，并用本节的命令启动普通 Studio。
 
 ### 修改前端后重新构建
@@ -44,24 +44,35 @@ npm --prefix studio-ui ci
 npm --prefix studio-ui run build
 ```
 
-构建会更新 `mobilerun/studio/static/`。打开工作流后，可以查看已发布版本，或者从所选版本创建草稿，在草稿上编排、做离线校验和模拟。画布会画出实际存在的分支、可跳过的步骤、刷新重试和按券商循环。不常用的参数在步骤的「高级设置」和右上角菜单的「工作流设置」里。
+构建会更新 `mobilerun/studio/static/`。改动显示逻辑后可以用 `npm --prefix studio-ui test` 做一次快速检查。
+
+### 页面结构
+
+左侧是定时计划和工作流列表，打开工作流后有三个视图：
+
+- **编排**：步骤、最近一次运行中这一步执行前后的手机画面（并排）、步骤设置。草稿里可以拖动步骤左侧的手柄调整顺序（也可以聚焦手柄后按上下键），点步骤之间的「+」插入，或在底部描述改动让 Agent 生成预览。带箭头的连线画出实际的执行路径：条件分支的两条路径和汇合点、可跳过步骤的绕行、刷新重试和按券商循环。
+- **运行**：用一台手机连续回放一次运行：先显示起始步骤执行前的画面，之后每一步只显示执行后的画面（失败的步骤显示停下时的画面），每步时间相同。暂停后可以手动切换执行前后。试跑开始后自动切到这里并跟随当前步骤，点任意步骤停止跟随，点「回到实时」恢复。
+- **版本**：每个版本相对上一版的改动、草稿的修改记录和回滚。
+
+不常用的参数在步骤的「高级设置」和右上角菜单的「工作流设置」里。
 
 ### 条件分支
 
-在草稿里，先放好两条路径需要的操作和一个共用的后续步骤。点画布连线上的「+」，选择「插入条件分支」，填目标应用包名、页面锚点和要判断的控件，再选择「控件不存在时」从哪一步开始，以及「汇合后执行」哪一步。若某一侧无需操作，可让它直接进入汇合步骤。
+在草稿里，先放好两条路径需要的操作和一个共用的后续步骤。点步骤之间的「+」，选择「条件分支」，填要判断的控件和所在页面的标志，再选择「否则」从哪一步开始，以及两条路径在哪一步汇合。若某一侧无需操作，可让它直接进入汇合步骤。
 
-执行器在页面锚点唯一时，用精确的控件 ID、文本或描述判断目标。唯一命中走「满足」，零命中走「否则」。观测不可用、页面无法确认或目标重复时，运行会停止，等待人工核对。选择的路径执行完后，汇合步骤和后续主线各执行一次。执行证据会记录所选路径和跳过的步骤。可先在右侧「审阅」的规则模拟里试条件。
+执行器在页面锚点唯一时，用精确的控件 ID、文本或描述判断目标。唯一命中走「满足」，零命中走「否则」。观测不可用、页面无法确认或目标重复时，运行会停止，等待人工核对。选择的路径执行完后，汇合步骤和后续主线各执行一次。执行证据会记录所选路径和跳过的步骤。可先选中分支步骤，在右侧的「规则模拟」里试条件。
 
 JSON 工作流在 `actions` 中使用 `action_type: "if_else"`，配置 `condition.package`、`condition.page_anchor` 和 `condition.selector`。用 `else_step_id` 标记否则路径的起点，用 `join_step_id` 标记汇合点。条件之后到否则入口之前的步骤属于满足路径，否则入口到汇合前的步骤属于否则路径。否则入口等于汇合点时，否则路径直接汇合。两条路径都按原有步骤规则执行。首版支持依次出现的向前分支和汇合。
 
 ## 多台电脑开发
 
-代码走公开仓库。`config.yaml`、`config/` 和 `workflows/` 的工作流定义走另一个**私有**仓库，由 `scripts/private_sync.sh` 同步，文件位置不变。交易密码 `config/credentials.yaml` 两边都不进，每台电脑手动拷贝一次。
+代码走公开仓库。券商档案 `config/broker_profiles.yaml` 和 `workflows/` 的工作流定义走另一个**私有**仓库，由 `scripts/private_sync.sh` 同步，文件位置不变。这个仓库可以给多个项目共用，每个项目用自己的分支，本项目是 `mobilerun`。能读这个仓库的密钥可以读到所有分支。`config.yaml`、`config/schedules.yaml` 和各工作流的 `recovery/` 由每台电脑各自保留。交易密码 `config/credentials.yaml` 两边都不进，每台电脑手动拷贝一次。
 
-第一台电脑先建一个空的私有仓库，再执行：
+第一台电脑先建一个空的私有仓库，再执行（`init` 只做设置，不发送任何内容）：
 
 ```bash
 scripts/private_sync.sh init git@github.com:<you>/<private-repo>.git
+scripts/private_sync.sh
 ```
 
 新电脑：
@@ -69,12 +80,17 @@ scripts/private_sync.sh init git@github.com:<you>/<private-repo>.git
 ```bash
 git clone -b <branch> git@github.com:<you>/mobilerun.git && cd mobilerun
 git config core.hooksPath .githooks
-scripts/private_sync.sh init git@github.com:<you>/<private-repo>.git   # 在首次运行 mobilerun 之前执行
+scripts/private_sync.sh init git@github.com:<you>/<private-repo>.git
+scripts/private_sync.sh                    # 在首次运行 mobilerun 之前执行；只接收的机器用 scripts/private_sync.sh pull
 uv sync --locked
 # 用隔空投送、scp 或密码管理器拷贝 config/credentials.yaml，再 chmod 600
 ```
 
-日常换电脑前后各执行一次 `scripts/private_sync.sh`（提交本地改动、拉取、推送）。两台电脑改了同一个文件时会停下，不覆盖任何一边。脚本发现私有仓库可被公开访问时拒绝同步。
+日常换电脑前后各执行一次 `scripts/private_sync.sh`（提交本地改动、拉取、推送）。两台电脑改了同一个文件时会停下并列出文件，不覆盖任何一边。
+
+只接收的机器（例如云主机）执行 `scripts/private_sync.sh pull`：拉取更新，不发送任何内容，只在本机改过的文件会列出来。给它配只读的 deploy key。同步会带上线上版本指针，下一次定时运行就会使用新版本，所以不要在交易时段拉取。
+
+脚本发现私有仓库可被公开访问时拒绝同步。
 
 **只在一台电脑上运行 `mobilerun workflow scheduler`。** 当天已完成的阶段只记录在本机，两台同时运行会重复下单。打开 Studio 不会启动定时任务。
 
