@@ -1,7 +1,7 @@
 """Single-process ASGI server hosting the Mobilerun Studio UI and Control Plane API.
 
 Designed for Linux cloud sandboxes (behind WebIDE port forwarding) and local dev:
-- Zero Node.js runtime dependency: serves prebuilt static React Flow assets from
+- Zero Node.js runtime dependency: serves the prebuilt static frontend from
   ``mobilerun/studio/static/``.
 - Shares :class:`WorkflowControlPlane` with CLI commands and external Agents.
 - Protects remote access with a startup token cookie / bearer header by default.

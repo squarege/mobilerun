@@ -54,6 +54,8 @@ const TYPE_VIEWS: Record<string, TypeView> = {
     detail: (_, s) => `允许 ${s.expected_values.join("、")}`,
   },
   cancel_active_order: { icon: "undo", title: () => "撤销当前委托" },
+  dismiss_new_share_popup: { icon: "x", title: () => "关闭新股申购弹窗", detail: () => "没有弹窗则继续" },
+  back: { icon: "undo", title: () => "返回上一页" },
   if_else: {
     icon: "branch",
     title: (a) => `如果出现${quote(selectorText((a.condition as Action | undefined)?.selector) || "未设置")}`,
@@ -69,12 +71,14 @@ export interface StepView {
   name: string;
 }
 
+/** Names Studio gives new steps. They say less than the parameters, and go stale once those change. */
+const STOCK_NAMES = new Set(["条件分支", "新增检查核对项", "点击唯一控件", "输入文本", "等待 2 秒"]);
+
 export function viewStep(step: StepCard): StepView {
   const { action } = step;
   const type = step.action_type === "type_secret" ? PASSWORD_VIEW : TYPE_VIEWS[step.action_type];
   const raw = str(action.label || action.intent).trim();
-  const generated = raw.startsWith(step.action_type) || (step.action_type === "if_else" && raw === "条件分支");
-  const name = generated ? "" : raw;
+  const name = raw.startsWith(step.action_type) || STOCK_NAMES.has(raw) ? "" : raw;
   if (!type) return { icon: "layers", title: name || step.title, detail: step.summary, name };
 
   const wording = type.title(action);

@@ -504,7 +504,9 @@ class WorkflowControlPlane:
         versions = self.list_versions(workflow_id)
         if not versions:
             raise ControlPlaneError("NOT_FOUND", f"workflow {workflow_id!r} not found", status_code=404)
-        target_v = version if version is not None else versions[-1]["version"]
+        # A draft in progress opens first, otherwise the live version: a higher number can be an archived or rolled-back one.
+        opens = next((v for v in versions if v["is_active"] and versions[-1]["status"] != "draft"), versions[-1])
+        target_v = version if version is not None else opens["version"]
         try:
             meta = self.registry.inspect(workflow_id, target_v)
         except FileNotFoundError as exc:
