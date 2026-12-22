@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -478,3 +479,79 @@ def test_optional_login_stage_runs_first_and_records_failures(tmp_path):
     batch = runner.store.read_batch("morning-check", "2026-06-11")
     assert batch["brokers"]["broker_a"]["login"]["success"] is True
     assert compute_due_slots(cfg, runner.store, datetime(2026, 6, 11, 8, 35, tzinfo=tz)) == []
+
+
+def test_preflight_failure_alerts_are_throttled_and_recovery_is_announced(tmp_path, monkeypatch):
+    profiles = tmp_path / "profiles.yaml"
+    profiles.write_text("brokers: {}\n", encoding="utf-8")
+    cfg = _sample_schedules_config(profiles, tmp_path / "missing_push.py")
+    cfg["schedules"][0]["preflight"] = {"alert_throttle_s": 300}
+    cfg_path = tmp_path / "schedules.yaml"
+    save_schedules_config(cfg_path, cfg)
+
+    runner = ScheduleRunner(
+        tmp_path / "workflows",
+        config_path=cfg_path,
+        preflight_fn=AsyncMock(
+            side_effect=[
+                (False, ["设备 127.0.0.1:8877 不可用: device offline"]),
+                (False, ["设备 127.0.0.1:8877 不可用: device offline"]),
+                (False, ["设备 127.0.0.1:8877 不可用: device unauthorized"]),
+                (False, ["设备 127.0.0.1:8877 不可用: device unauthorized"]),
+                (True, []),
+                (True, []),
+            ]
+        ),
+    )
+    runner._exec_place_stage = AsyncMock(return_value={"status": "SUCCESS", "stage": "place"})
+    sent: list[tuple[str, bool]] = []
+
+    async def fake_send(self, *, message, image_path=None, alert=False, preview_dir=None):
+        sent.append((message, alert))
+        return {"sent": True}
+
+    monkeypatch.setattr(ExternalNotifier, "send", fake_send)
+    now = datetime(2026, 6, 11, 8, 40, 0, tzinfo=get_timezone("Asia/Shanghai"))
+
+    def run_stage():
+        return asyncio.run(
+            runner.run_schedule(
+                "morning-check", stage="place", now_override=now, enforce_cutoff=False
+            )
+        )
+
+    # 1st failure alerts; 2nd identical failure 1s later is folded into the count.
+    assert run_stage()["status"] == "PREFLIGHT_FAILED"
+    assert run_stage()["status"] == "PREFLIGHT_FAILED"
+    assert len(sent) == 1 and sent[0][1] is True
+    state = runner.store.get_schedule_state("morning-check")
+    rec = state["preflight_alerts"]["2026-06-11:place"]
+    assert rec["failures"] == 2 and rec["suppressed"] == 1
+
+    # A changed reason alerts immediately, while still reporting the suppressed repeats.
+    assert run_stage()["status"] == "PREFLIGHT_FAILED"
+    assert len(sent) == 2
+    assert "device unauthorized" in sent[1][0]
+    assert "已抑制 1 条重复告警" in sent[1][0]
+
+    # Once the throttle elapses, the next repeated failure reminds again.
+    runner.store.update_schedule_state(
+        "morning-check",
+        lambda e: e["preflight_alerts"]["2026-06-11:place"].__setitem__(
+            "last_alert_at", time.time() - 301
+        ),
+    )
+    assert run_stage()["status"] == "PREFLIGHT_FAILED"
+    assert len(sent) == 3
+
+    # Healthy preflight after the failures sends exactly one all-clear, once.
+    assert run_stage()["status"] == "SUCCESS"
+    assert len(sent) == 4
+    recovery = sent[3][0]
+    assert "已恢复" in recovery
+    assert "体检失败 4 次" in recovery
+    assert "已抑制 1 条重复告警" in recovery
+    assert "device unauthorized" in recovery
+
+    assert run_stage()["status"] == "SUCCESS"
+    assert len(sent) == 4

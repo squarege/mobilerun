@@ -49,6 +49,9 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
         Path("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"),
         Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+        # RHEL / CentOS package location (wqy-microhei-fonts).
+        Path("/usr/share/fonts/wqy-microhei/wqy-microhei.ttc"),
+        Path("/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc"),
         Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "msyh.ttc",
     ]
     for candidate in candidates:

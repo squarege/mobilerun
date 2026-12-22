@@ -35,6 +35,11 @@ DEFAULT_TIMEZONE = "Asia/Shanghai"
 CALENDAR_KINDS = ("cn_trading_day", "daily", "weekday", "sunday")
 SCHEDULE_KINDS = ("staged_broker_inspection", "workflow")
 
+# The daemon retries an unfinished slot every second; without throttling an offline
+# device turns into hundreds of identical alert pushes. Send the first failure, any
+# change of reason, then at most one reminder per this many seconds.
+DEFAULT_PREFLIGHT_ALERT_THROTTLE_S = 300.0
+
 _SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$")
@@ -277,6 +282,13 @@ def validate_schedules_config(raw: Any) -> dict[str, Any]:
 
         preflight_raw = item.get("preflight") or {}
         safety_raw = item.get("safety") or {}
+        raw_throttle = preflight_raw.get("alert_throttle_s", DEFAULT_PREFLIGHT_ALERT_THROTTLE_S)
+        try:
+            alert_throttle_s = max(0.0, float(raw_throttle))
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"Schedule {sid}: preflight.alert_throttle_s must be a number of seconds"
+            ) from None
         normalized: dict[str, Any] = {
             "id": sid,
             "name": str(item.get("name") or sid).strip() or sid,
@@ -290,6 +302,7 @@ def validate_schedules_config(raw: Any) -> dict[str, Any]:
                 "doctor": bool(preflight_raw.get("doctor", True)),
                 "auto_recover_portal": bool(preflight_raw.get("auto_recover_portal", True)),
                 "wake_screen": bool(preflight_raw.get("wake_screen", True)),
+                "alert_throttle_s": alert_throttle_s,
             },
             "safety": {
                 "only_active_version": bool(safety_raw.get("only_active_version", True)),
@@ -926,6 +939,46 @@ def _workflow_package(registry: WorkflowRegistry, workflow_id: str) -> Optional[
     return None
 
 
+def _preflight_throttle_seconds(preflight_cfg: dict[str, Any]) -> float:
+    try:
+        return max(
+            0.0,
+            float(preflight_cfg.get("alert_throttle_s", DEFAULT_PREFLIGHT_ALERT_THROTTLE_S)),
+        )
+    except (TypeError, ValueError):
+        return DEFAULT_PREFLIGHT_ALERT_THROTTLE_S
+
+
+def _format_preflight_recovery(
+    schedule_name: str,
+    stage_label: str,
+    device: str,
+    record: dict[str, Any],
+) -> str:
+    """Build the all-clear push sent once a failing preflight starts passing again."""
+    failures = int(record.get("failures") or 0)
+    suppressed = int(record.get("suppressed") or 0)
+    first_ts = float(record.get("first_failed_at") or 0)
+    recovered_ts = time.time()
+    first_txt = (
+        datetime.fromtimestamp(first_ts, INSPECTION_TZ).strftime("%H:%M:%S") if first_ts else "?"
+    )
+    recovered_txt = datetime.fromtimestamp(recovered_ts, INSPECTION_TZ).strftime("%H:%M:%S")
+    duration_s = max(0.0, recovered_ts - first_ts) if first_ts else 0.0
+    duration_txt = (
+        f"{int(duration_s // 60)}分{int(duration_s % 60):02d}秒"
+        if duration_s >= 60
+        else f"{int(duration_s)}秒"
+    )
+    repeat_txt = f"已抑制 {suppressed} 条重复告警" if suppressed else "无重复告警"
+    return (
+        f"✅ 早盘巡检已恢复 [{schedule_name}] {stage_label}：设备 {device} 已恢复正常，巡检继续执行。\n"
+        f"故障时段 {first_txt}–{recovered_txt}（约 {duration_txt}），"
+        f"期间体检失败 {failures} 次，{repeat_txt}。\n"
+        f"最近错误：{record.get('reason') or '未知'}"
+    )
+
+
 class ScheduleRunner:
     """Executes scheduled workflows and 3-stage morning broker inspections."""
 
@@ -994,6 +1047,83 @@ class ScheduleRunner:
 
     def _preview_dir(self, schedule_id: str, day_iso: str) -> Path:
         return self.store.batches_root / day_iso / f"{schedule_id}_notify"
+
+    @staticmethod
+    def _preflight_alert_key(day_iso: str, stage: str) -> str:
+        return f"{day_iso}:{stage}"
+
+    def _note_preflight_failure(
+        self,
+        schedule_id: str,
+        alert_key: str,
+        reason: str,
+        *,
+        throttle_s: float,
+    ) -> dict[str, Any]:
+        """Record a preflight failure and decide whether this one should alert.
+
+        The daemon retries an unfinished slot every second, so an outage of a couple
+        of minutes would otherwise push hundreds of identical alerts. Alert on the
+        first failure, immediately on a reason change (offline -> unauthorized), and
+        at most once per *throttle_s*; count the rest and fold them into the next
+        alert / recovery notice.
+        """
+        decision: dict[str, Any] = {}
+        now_ts = time.time()
+
+        def _apply(entry: dict[str, Any]) -> None:
+            alerts = entry.setdefault("preflight_alerts", {})
+            rec = dict(alerts.get(alert_key) or {})
+            failures = int(rec.get("failures") or 0) + 1
+            suppressed = int(rec.get("suppressed") or 0)
+            first_failed_at = float(rec.get("first_failed_at") or now_ts)
+            last_alert_at = float(rec.get("last_alert_at") or 0)
+            reason_changed = bool(rec) and rec.get("reason") != reason
+            should_alert = (
+                not rec or reason_changed or now_ts - last_alert_at >= max(0.0, throttle_s)
+            )
+            if should_alert:
+                rec["last_alert_at"] = now_ts
+            else:
+                suppressed += 1
+            rec.update(
+                {
+                    "first_failed_at": first_failed_at,
+                    "reason": reason,
+                    "failures": failures,
+                    "suppressed": suppressed,
+                }
+            )
+            alerts[alert_key] = rec
+            if len(alerts) > 40:  # bound history across days
+                for stale in sorted(alerts)[:-40]:
+                    alerts.pop(stale, None)
+            decision.update(
+                {
+                    "should_alert": should_alert,
+                    "first_failed_at": first_failed_at,
+                    "failures": failures,
+                    "suppressed": suppressed,
+                    "reason_changed": reason_changed,
+                }
+            )
+
+        self.store.update_schedule_state(schedule_id, _apply)
+        return decision
+
+    def _consume_preflight_recovery(
+        self, schedule_id: str, alert_key: str
+    ) -> Optional[dict[str, Any]]:
+        """Pop and return the failure record for *alert_key* after a healthy preflight."""
+        info: dict[str, Any] = {}
+
+        def _apply(entry: dict[str, Any]) -> None:
+            rec = entry.setdefault("preflight_alerts", {}).pop(alert_key, None)
+            if isinstance(rec, dict):
+                info.update(rec)
+
+        self.store.update_schedule_state(schedule_id, _apply)
+        return info or None
 
     async def _run_single_workflow(
         self,
@@ -1161,15 +1291,46 @@ class ScheduleRunner:
             auto_recover_portal=bool(preflight_cfg.get("auto_recover_portal", True)),
             wake_screen=bool(preflight_cfg.get("wake_screen", True)),
         )
+        alert_key = self._preflight_alert_key(day_iso, "workflow")
         if not ok:
             reason = "; ".join(pf_notes)
             logger.error("🛑 Schedule %s preflight failed: %s", sid, reason)
+            notice = self._note_preflight_failure(
+                sid,
+                alert_key,
+                reason,
+                throttle_s=_preflight_throttle_seconds(preflight_cfg),
+            )
+            if notice["should_alert"]:
+                suffix = (
+                    f"\n（此前已抑制 {notice['suppressed']} 条重复告警）"
+                    if notice["suppressed"]
+                    else ""
+                )
+                await notifier.send(
+                    message=f"🛑 定时任务 [{schedule['name']}] 前置体检失败：{reason}{suffix}",
+                    alert=True,
+                    preview_dir=self._preview_dir(sid, day_iso),
+                )
+            else:
+                logger.warning(
+                    "⏳ Schedule %s preflight still failing (alert suppressed, %d repeated): %s",
+                    sid,
+                    notice["suppressed"],
+                    reason,
+                )
+            return {"status": "PREFLIGHT_FAILED", "schedule_id": sid, "reason": reason}
+
+        recovery = self._consume_preflight_recovery(sid, alert_key)
+        if recovery:
+            logger.info("✅ Schedule %s preflight recovered; sending recovery notice", sid)
             await notifier.send(
-                message=f"🛑 定时任务 [{schedule['name']}] 前置体检失败：{reason}",
+                message=_format_preflight_recovery(
+                    schedule["name"], "前置体检", device, recovery
+                ),
                 alert=True,
                 preview_dir=self._preview_dir(sid, day_iso),
             )
-            return {"status": "PREFLIGHT_FAILED", "schedule_id": sid, "reason": reason}
 
         job_results = []
         any_failed = False
@@ -1358,6 +1519,7 @@ class ScheduleRunner:
             wake_screen=bool(preflight_cfg.get("wake_screen", True)),
             warm_package=warm_pkg,
         )
+        alert_key = self._preflight_alert_key(day_iso, stage)
         if not ok:
             reason = "; ".join(pf_notes)
             batch["stages"][stage] = {
@@ -1366,12 +1528,43 @@ class ScheduleRunner:
                 "finished_at": time.time(),
             }
             self.store.write_batch(sid, day_iso, batch)
+            notice = self._note_preflight_failure(
+                sid,
+                alert_key,
+                reason,
+                throttle_s=_preflight_throttle_seconds(preflight_cfg),
+            )
+            if notice["should_alert"]:
+                suffix = (
+                    f"\n（此前已抑制 {notice['suppressed']} 条重复告警）"
+                    if notice["suppressed"]
+                    else ""
+                )
+                await notifier.send(
+                    message=f"🛑 早盘巡检 [{schedule['name']}] 阶段 {stage} 体检失败：{reason}{suffix}",
+                    alert=True,
+                    preview_dir=self._preview_dir(sid, day_iso),
+                )
+            else:
+                logger.warning(
+                    "⏳ %s [%s] preflight still failing (alert suppressed, %d repeated): %s",
+                    sid,
+                    stage,
+                    notice["suppressed"],
+                    reason,
+                )
+            return {"status": "PREFLIGHT_FAILED", "stage": stage, "reason": reason}
+
+        recovery = self._consume_preflight_recovery(sid, alert_key)
+        if recovery:
+            logger.info("✅ %s [%s] preflight recovered; sending recovery notice", sid, stage)
             await notifier.send(
-                message=f"🛑 早盘巡检 [{schedule['name']}] 阶段 {stage} 体检失败：{reason}",
+                message=_format_preflight_recovery(
+                    schedule["name"], f"阶段 {stage}", device, recovery
+                ),
                 alert=True,
                 preview_dir=self._preview_dir(sid, day_iso),
             )
-            return {"status": "PREFLIGHT_FAILED", "stage": stage, "reason": reason}
 
         if stage == "login":
             return await self._exec_login_stage(
