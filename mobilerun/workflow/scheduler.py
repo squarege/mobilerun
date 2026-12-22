@@ -39,6 +39,8 @@ SCHEDULE_KINDS = ("staged_broker_inspection", "workflow")
 # device turns into hundreds of identical alert pushes. Send the first failure, any
 # change of reason, then at most one reminder per this many seconds.
 DEFAULT_PREFLIGHT_ALERT_THROTTLE_S = 300.0
+# The all-clear goes out while a stage is waiting to start, and the push script has no time limit of its own.
+RECOVERY_NOTICE_MAX_S = 3.0
 
 _SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -1125,6 +1127,17 @@ class ScheduleRunner:
         self.store.update_schedule_state(schedule_id, _apply)
         return info or None
 
+    @staticmethod
+    async def _announce_recovery(notifier: ExternalNotifier, message: str, preview_dir: Path) -> None:
+        """Send the all-clear, but never let a slow push hold up an order or a cancel."""
+        try:
+            await asyncio.wait_for(
+                notifier.send(message=message, alert=True, preview_dir=preview_dir),
+                timeout=RECOVERY_NOTICE_MAX_S,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("⏳ Recovery notice still sending after %.0fs; starting the stage", RECOVERY_NOTICE_MAX_S)
+
     async def _run_single_workflow(
         self,
         workflow_id: str,
@@ -1324,12 +1337,10 @@ class ScheduleRunner:
         recovery = self._consume_preflight_recovery(sid, alert_key)
         if recovery:
             logger.info("✅ Schedule %s preflight recovered; sending recovery notice", sid)
-            await notifier.send(
-                message=_format_preflight_recovery(
-                    schedule["name"], "前置体检", device, recovery
-                ),
-                alert=True,
-                preview_dir=self._preview_dir(sid, day_iso),
+            await self._announce_recovery(
+                notifier,
+                _format_preflight_recovery(schedule["name"], "前置体检", device, recovery),
+                self._preview_dir(sid, day_iso),
             )
 
         job_results = []
@@ -1558,12 +1569,10 @@ class ScheduleRunner:
         recovery = self._consume_preflight_recovery(sid, alert_key)
         if recovery:
             logger.info("✅ %s [%s] preflight recovered; sending recovery notice", sid, stage)
-            await notifier.send(
-                message=_format_preflight_recovery(
-                    schedule["name"], f"阶段 {stage}", device, recovery
-                ),
-                alert=True,
-                preview_dir=self._preview_dir(sid, day_iso),
+            await self._announce_recovery(
+                notifier,
+                _format_preflight_recovery(schedule["name"], f"阶段 {stage}", device, recovery),
+                self._preview_dir(sid, day_iso),
             )
 
         if stage == "login":

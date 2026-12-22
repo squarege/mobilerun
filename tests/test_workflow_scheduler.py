@@ -555,3 +555,48 @@ def test_preflight_failure_alerts_are_throttled_and_recovery_is_announced(tmp_pa
 
     assert run_stage()["status"] == "SUCCESS"
     assert len(sent) == 4
+
+
+def test_a_slow_push_does_not_hold_up_the_stage_after_recovery(tmp_path, monkeypatch):
+    started, pushed = tmp_path / "started", tmp_path / "pushed"
+    push = tmp_path / "push.py"
+    push.write_text(
+        "import pathlib, time\n"
+        "def push_msg(message, users, groups):\n"
+        "    end = time.monotonic() + 2\n"
+        f"    while '已恢复' in message and time.monotonic() < end and not pathlib.Path({str(started)!r}).exists():\n"
+        "        time.sleep(0.02)\n"
+        f"    pathlib.Path({str(pushed)!r}).write_text(message)\n",
+        encoding="utf-8",
+    )
+    profiles = tmp_path / "profiles.yaml"
+    profiles.write_text("brokers: {}\n", encoding="utf-8")
+    cfg = _sample_schedules_config(profiles, push)
+    cfg["notifier"].update(enabled=True, alert_groups=["g"])
+    cfg_path = tmp_path / "schedules.yaml"
+    save_schedules_config(cfg_path, cfg)
+    monkeypatch.setattr("mobilerun.workflow.scheduler.RECOVERY_NOTICE_MAX_S", 0.1)
+    runner = ScheduleRunner(
+        tmp_path / "workflows",
+        config_path=cfg_path,
+        preflight_fn=AsyncMock(side_effect=[(False, ["offline"]), (True, [])]),
+    )
+    waited_for_push = []
+
+    async def cancel_stage(*_args, **_kwargs):
+        waited_for_push.append("已恢复" in pushed.read_text())
+        started.touch()
+        return {"status": "SUCCESS", "stage": "cancel"}
+
+    runner._exec_cancel_stage = cancel_stage
+    now = datetime(2026, 6, 11, 9, 16, 0, tzinfo=get_timezone("Asia/Shanghai"))
+
+    async def run_twice():
+        return [
+            (await runner.run_schedule("morning-check", stage="cancel", now_override=now, enforce_cutoff=False))["status"]
+            for _ in range(2)
+        ]
+
+    assert asyncio.run(run_twice()) == ["PREFLIGHT_FAILED", "SUCCESS"]
+    assert waited_for_push == [False]
+    assert "已恢复" in pushed.read_text()  # late, but it still arrives
