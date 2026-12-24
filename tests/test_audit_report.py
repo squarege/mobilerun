@@ -5,7 +5,11 @@ import pytest
 from click.testing import CliRunner
 from PIL import Image, ImageFont
 
-from mobilerun.workflow.audit_report import build_audit_row, generate_audit_report
+from mobilerun.workflow.audit_report import (
+    build_audit_row,
+    build_merged_audit_row,
+    generate_audit_report,
+)
 from mobilerun.workflow.cli import workflow_cli
 
 
@@ -356,3 +360,185 @@ def test_audit_report_infers_unknown_after_high_risk_action(tmp_path):
     row = build_audit_row(run)
     assert row["conclusion"] == "未知"
     assert any("副作用结果：未知" in note for note in row["notes"])
+
+
+def _write_audit_run(path, *, broker, status, events, failure_reason=None, manual_review=False):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "run_id": path.name,
+                "workflow_id": "audit",
+                "parameters": {"broker_name": broker},
+            }
+        )
+    )
+    result = {"status": status}
+    if failure_reason:
+        result["failure_reason"] = failure_reason
+    if manual_review:
+        result["details"] = {"manual_review_required": True}
+    (path / "result.json").write_text(json.dumps(result))
+    (path / "journal.jsonl").write_text(
+        "\n".join(json.dumps(event, ensure_ascii=False) for event in events) + "\n"
+    )
+    return path
+
+
+def test_audit_report_collapses_insufficient_funds_rejection_and_downstream_failures(tmp_path):
+    place = _write_audit_run(
+        tmp_path / "place",
+        broker="国金证券",
+        status="UNKNOWN_OUTCOME",
+        events=[
+            {"event": "broker_session", "selected": True},
+            {"event": "money_verification", "label": "pre_order_funds_check", "verified": True},
+            {
+                "event": "step",
+                "action_type": "tap_selector",
+                "status": "VERIFIED",
+                "action": {"risk": "high"},
+            },
+            {
+                "event": "divergence",
+                "observed_state": {
+                    "nodes": [
+                        {
+                            "text": "当前账户888****881可用资金不足 ,还差0.430元 "
+                            "报错：可用资金不足，请检查委托数量是否超限，也可点击转入资金可前往银证转帐。"
+                        }
+                    ]
+                },
+            },
+        ],
+        failure_reason="unknown_outcome: action failed: tap_selector",
+    )
+    cancel = _write_audit_run(
+        tmp_path / "cancel",
+        broker="国金证券",
+        status="MACRO_SUCCESS",
+        events=[{"event": "cancel_target", "found": True}],
+    )
+    verify = _write_audit_run(
+        tmp_path / "verify",
+        broker="国金证券",
+        status="FAILED",
+        events=[
+            {"event": "broker_session", "selected": True},
+            {
+                "event": "order_status_verification",
+                "phase": "cancelled",
+                "verified": False,
+                "observed_statuses": ["未知状态"],
+            },
+        ],
+        failure_reason="请人工核对委托和券商业务时段（开市、休市或清算）。",
+        manual_review=True,
+    )
+
+    row = build_merged_audit_row([place, cancel, verify], broker_name="国金证券")
+    assert row["conclusion"] == "失败"
+    assert row["order"] == "失败"
+    assert row["cancel"] == "—"
+    assert row["notes"] == [
+        "下单失败：可用资金不足（还差0.430元），未形成有效委托；撤单与核验不适用"
+    ]
+    assert not any("运行状态" in note or "撤单状态" in note for note in row["notes"])
+    assert not any("请人工核对委托和券商业务时段" in note for note in row["notes"])
+
+
+def test_audit_report_aggregates_matching_pre_and_post_funds_warnings(tmp_path):
+    run = _write_audit_run(
+        tmp_path / "run",
+        broker="中金财富",
+        status="MACRO_SUCCESS",
+        events=[
+            {"event": "broker_session", "selected": True},
+            {
+                "event": "order_status_verification",
+                "phase": "route",
+                "verified": True,
+                "observed_statuses": ["KSGT"],
+            },
+            {"event": "order_status_verification", "phase": "pending", "verified": True},
+            {"event": "order_status_verification", "phase": "cancelled", "verified": True},
+            {
+                "event": "money_verification",
+                "label": "pre_order_funds_check",
+                "verified": False,
+                "calculated_value": 434.2,
+                "target_value": 447.25,
+                "difference": -13.05,
+            },
+            {
+                "event": "money_verification",
+                "label": "post_cancel_funds_check",
+                "verified": False,
+                "calculated_value": 434.2,
+                "target_value": 447.25,
+                "difference": -13.05,
+            },
+        ],
+    )
+    row = build_audit_row(run)
+    assert row["funds"] == "警告"
+    assert row["notes"] == [
+        "资金核对: 可用+总市值=434.20, 总资产=447.25, 差值=-13.05（下单前、撤单后一致）"
+    ]
+
+
+def test_audit_report_aggregates_same_difference_with_different_funds_values(tmp_path):
+    run = _write_audit_run(
+        tmp_path / "run",
+        broker="金融街证券",
+        status="MACRO_SUCCESS",
+        events=[
+            {"event": "broker_session", "selected": True},
+            {
+                "event": "order_status_verification",
+                "phase": "route",
+                "verified": True,
+                "observed_statuses": ["KSGT"],
+            },
+            {"event": "order_status_verification", "phase": "pending", "verified": True},
+            {"event": "order_status_verification", "phase": "cancelled", "verified": True},
+            {
+                "event": "money_verification",
+                "label": "pre_order_funds_check",
+                "verified": False,
+                "calculated_value": 26953.3,
+                "target_value": 27915.66,
+                "difference": -962.36,
+            },
+            {
+                "event": "money_verification",
+                "label": "post_cancel_funds_check",
+                "verified": False,
+                "calculated_value": 26987.3,
+                "target_value": 27949.66,
+                "difference": -962.36,
+            },
+        ],
+    )
+    row = build_audit_row(run)
+    assert row["notes"] == [
+        "资金核对: 差值一致 -962.36"
+        "（下单前 可用+总市值=26953.30, 总资产=27915.66；"
+        "撤单后 可用+总市值=26987.30, 总资产=27949.66）"
+    ]
+
+
+def test_audit_report_collapses_blocked_place_stage_before_any_order(tmp_path):
+    run = _write_audit_run(
+        tmp_path / "run",
+        broker="中金财富",
+        status="BLOCKED",
+        events=[{"event": "broker_session", "selected": True}],
+        failure_reason="guarded tap target not ready or tap failed",
+    )
+    row = build_audit_row(run)
+    assert row["conclusion"] == "失败"
+    assert row["notes"] == [
+        "下单阶段未完成（BLOCKED：guarded tap target not ready or tap failed），"
+        "未形成有效委托；撤单与核验不适用"
+    ]

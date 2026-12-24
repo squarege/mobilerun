@@ -7,6 +7,7 @@ import html
 import json
 import logging
 import mimetypes
+import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
@@ -74,24 +75,147 @@ def _money_text(value: Any) -> str:
         return "—"
 
 
+_MONEY_LABELS = {
+    "pre_order_funds_check": "下单前资金核对",
+    "post_cancel_funds_check": "撤单后资金核对",
+}
+_PRE_FUNDS_LABELS = {"pre_order_funds_check", "下单前资金核对"}
+_POST_FUNDS_LABELS = {"post_cancel_funds_check", "撤单后资金核对"}
+_FUNDS_SHORTAGE_RE = re.compile(r"还差\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*元")
+_HIGH_RISK_ACTION_TYPES = {
+    "cancel_active_order",
+    "submit",
+    "purchase",
+    "pay",
+    "delete",
+    "authorize",
+    "confirm",
+}
+_FAILURE_CAUSE_MARKERS = (
+    ("非交易时间", ("非交易时间", "不在交易时间", "休市")),
+    ("委托数量超限", ("委托数量超限", "数量超限")),
+    ("委托价格超出涨跌停范围", ("超出涨跌停", "涨跌停")),
+    ("未开通相关业务权限", ("未开通",)),
+    ("密码错误", ("密码错误",)),
+    ("股东账户异常", ("无此股东账户",)),
+)
+
+
 def _funds(events: list[dict[str, Any]]) -> tuple[str, list[str]]:
     checks = [event for event in events if event.get("event") == "money_verification"]
     if not checks:
         return "—", []
-    notes = []
+    failed = []
     for event in checks:
         if event.get("verified"):
             continue
+        raw_label = event.get("label") or "资金核算"
+        label = _MONEY_LABELS.get(raw_label, raw_label)
         calculated = _money_text(event.get("calculated_value"))
         target = _money_text(event.get("target_value"))
         difference = _money_text(event.get("difference"))
-        label = event.get("label") or "资金核算"
-        label = {
-            "pre_order_funds_check": "下单前资金核对",
-            "post_cancel_funds_check": "撤单后资金核对",
-        }.get(label, label)
-        notes.append(f"{label}: 可用+总市值={calculated}, 总资产={target}, 差值={difference}")
+        failed.append(
+            {
+                "raw_label": raw_label,
+                "calculated": calculated,
+                "target": target,
+                "difference": difference,
+                "line": f"{label}: 可用+总市值={calculated}, 总资产={target}, 差值={difference}",
+            }
+        )
+    notes: list[str] = []
+    pre = [item for item in failed if item["raw_label"] in _PRE_FUNDS_LABELS]
+    post = [item for item in failed if item["raw_label"] in _POST_FUNDS_LABELS]
+    combined = None
+    if len(pre) == 1 and len(post) == 1 and pre[0]["difference"] == post[0]["difference"]:
+        a, b = pre[0], post[0]
+        if a["calculated"] == b["calculated"] and a["target"] == b["target"] and a["difference"] != "—":
+            combined = (
+                f"资金核对: 可用+总市值={a['calculated']}, 总资产={a['target']}, "
+                f"差值={a['difference']}（下单前、撤单后一致）"
+            )
+        elif a["difference"] != "—":
+            combined = (
+                f"资金核对: 差值一致 {a['difference']}"
+                f"（下单前 可用+总市值={a['calculated']}, 总资产={a['target']}；"
+                f"撤单后 可用+总市值={b['calculated']}, 总资产={b['target']}）"
+            )
+    if combined:
+        for item in failed:
+            if item is pre[0]:
+                notes.append(combined)
+            elif item is post[0]:
+                continue
+            else:
+                notes.append(item["line"])
+    else:
+        notes = [item["line"] for item in failed]
     return ("通过" if all(event.get("verified") for event in checks) else "警告"), notes
+
+
+def _failure_cause(events: list[dict[str, Any]]) -> str | None:
+    """Extract a human-readable root cause from observed screen text."""
+    texts: list[str] = []
+    for event in events:
+        if event.get("event") == "divergence":
+            observed = event.get("observed_state") or {}
+            for node in observed.get("nodes") or []:
+                if isinstance(node, dict) and node.get("text"):
+                    texts.append(str(node["text"]))
+        elif event.get("event") == "observation":
+            summary = event.get("observed_summary") or {}
+            if isinstance(summary, dict):
+                texts.extend(str(text) for text in summary.get("texts") or [] if text)
+    if not texts:
+        return None
+    joined = " ".join(texts)
+    if "资金不足" in joined:
+        match = _FUNDS_SHORTAGE_RE.search(joined)
+        return f"可用资金不足（还差{match.group(1)}元）" if match else "可用资金不足"
+    for label, markers in _FAILURE_CAUSE_MARKERS:
+        if any(marker in joined for marker in markers):
+            return label
+    return None
+
+
+def _has_high_risk_attempt(events: list[dict[str, Any]]) -> bool:
+    for event in events:
+        if event.get("event") != "step" or event.get("status") not in {"STARTED", "VERIFIED"}:
+            continue
+        action = event.get("action") or {}
+        if action.get("risk") == "high" or event.get("action_type") in _HIGH_RISK_ACTION_TYPES:
+            return True
+    return False
+
+
+def _failure_context(events: list[dict[str, Any]], result_status: str | None) -> dict[str, Any]:
+    pending_present = any(
+        event.get("event") == "order_status_verification" and event.get("phase") == "pending"
+        for event in events
+    )
+    cancel_verified = any(
+        event.get("event") == "order_status_verification"
+        and event.get("phase") == "cancelled"
+        and event.get("verified")
+        for event in events
+    )
+    cause = _failure_cause(events)
+    high_risk_attempted = _has_high_risk_attempt(events)
+    no_order_formed = not pending_present and not cancel_verified
+    confirmed_rejection = bool(no_order_formed and cause)
+    not_reached_order = bool(
+        no_order_formed
+        and not confirmed_rejection
+        and not high_risk_attempted
+        and result_status
+        in {"BLOCKED", "INFRASTRUCTURE_ERROR", "FAILED", "CANCELLED", "WINDOW_MISSED"}
+    )
+    return {
+        "cause": cause,
+        "confirmed_rejection": confirmed_rejection,
+        "not_reached_order": not_reached_order,
+        "collapse": confirmed_rejection or not_reached_order,
+    }
 
 
 def _status_evidence(
@@ -174,8 +298,37 @@ def _abnormal_notes(
     order: str,
     cancel: str,
     result_status: str | None,
+    *,
+    context: dict[str, Any] | None = None,
+    failure_reasons: Iterable[Any] = (),
 ) -> list[str]:
+    context = context or _failure_context(events, result_status)
     notes: list[str] = []
+    if context["confirmed_rejection"]:
+        notes.append(f"下单失败：{context['cause']}，未形成有效委托；撤单与核验不适用")
+        if funds == "警告":
+            _, fund_notes = _funds(events)
+            notes.extend(fund_notes)
+        if connectivity not in {"通过", "—"}:
+            notes.append(f"站点连通性：{connectivity}{_status_evidence(events, 'broker_session')}")
+        return notes
+    if context["not_reached_order"]:
+        reason = next(
+            (
+                str(item).strip()
+                for item in failure_reasons
+                if item and "请人工核对" not in str(item)
+            ),
+            "",
+        )
+        detail = f"{result_status}：{reason}" if reason else str(result_status)
+        notes.append(f"下单阶段未完成（{detail}），未形成有效委托；撤单与核验不适用")
+        if funds == "警告":
+            _, fund_notes = _funds(events)
+            notes.extend(fund_notes)
+        if connectivity == "失败":
+            notes.append(f"站点连通性：失败{_status_evidence(events, 'broker_session')}")
+        return notes
     if connectivity != "通过":
         notes.append(f"站点连通性：{connectivity}{_status_evidence(events, 'broker_session')}")
     if route in {"失败", "—"}:
@@ -207,22 +360,7 @@ def _abnormal_notes(
 def _side_effect_unknown(events: list[dict[str, Any]], result_status: str | None) -> bool:
     if result_status != "FAILED":
         return False
-    high_risk = {
-        "cancel_active_order",
-        "submit",
-        "purchase",
-        "pay",
-        "delete",
-        "authorize",
-        "confirm",
-    }
-    attempted = []
-    for event in events:
-        if event.get("event") != "step" or event.get("status") not in {"STARTED", "VERIFIED"}:
-            continue
-        action = event.get("action") or {}
-        if action.get("risk") == "high" or event.get("action_type") in high_risk:
-            attempted.append(event.get("action_type"))
+    attempted = _has_high_risk_attempt(events)
     cancelled = any(
         event.get("event") == "order_status_verification"
         and event.get("phase") == "cancelled"
@@ -268,17 +406,33 @@ def build_audit_row(run_dir: str | Path) -> dict[str, Any]:
     cancel = _column(events, "order_status_verification", "cancelled")
     route = _route(events)
     result_status = result.get("status")
-    notes = _abnormal_notes(events, connectivity, route, funds, order, cancel, result_status)
+    context = _failure_context(events, result_status)
+    if context["confirmed_rejection"]:
+        order = "失败"
+        cancel = "—"
+    notes = _abnormal_notes(
+        events,
+        connectivity,
+        route,
+        funds,
+        order,
+        cancel,
+        result_status,
+        context=context,
+        failure_reasons=[result.get("failure_reason")],
+    )
     manual_review = (result.get("details") or {}).get("manual_review_required") is True
-    if manual_review and result.get("failure_reason"):
+    if manual_review and result.get("failure_reason") and not context["collapse"]:
         notes.append(result["failure_reason"])
     if session_recovered:
         notes.append("会话恢复：首次券商会话未建立，恢复重试后成功")
     evidence = _evidence_screenshots(run_dir, events)
-    inferred_unknown = _side_effect_unknown(events, result_status)
+    inferred_unknown = _side_effect_unknown(events, result_status) and not context["collapse"]
     if inferred_unknown:
         notes.append("副作用结果：未知，已执行高风险动作但未完成后续核验")
-    if inferred_unknown or result_status == "UNKNOWN_OUTCOME":
+    if context["confirmed_rejection"]:
+        conclusion = "失败"
+    elif inferred_unknown or result_status == "UNKNOWN_OUTCOME":
         conclusion = "未知"
     elif manual_review:
         conclusion = "警告"
@@ -397,10 +551,26 @@ def build_merged_audit_row(
     else:
         overall_status = None
 
-    notes = _abnormal_notes(all_events, connectivity, route, funds, order, cancel, overall_status)
+    context = _failure_context(all_events, overall_status)
+    if context["confirmed_rejection"]:
+        order = "失败"
+        cancel = "—"
+    notes = _abnormal_notes(
+        all_events,
+        connectivity,
+        route,
+        funds,
+        order,
+        cancel,
+        overall_status,
+        context=context,
+        failure_reasons=[res.get("failure_reason") for res in results],
+    )
     for res in results:
-        if (res.get("details") or {}).get("manual_review_required") is True and res.get(
-            "failure_reason"
+        if (
+            (res.get("details") or {}).get("manual_review_required") is True
+            and res.get("failure_reason")
+            and not context["collapse"]
         ):
             notes.append(str(res["failure_reason"]))
     if session_recovered:
@@ -409,11 +579,13 @@ def build_merged_audit_row(
         if note and note not in notes:
             notes.append(note)
 
-    inferred_unknown = _side_effect_unknown(all_events, overall_status)
+    inferred_unknown = _side_effect_unknown(all_events, overall_status) and not context["collapse"]
     if inferred_unknown:
         notes.append("副作用结果：未知，已执行高风险动作但未完成后续核验")
 
-    if inferred_unknown or (overall_status == "UNKNOWN_OUTCOME" and cancel != "通过"):
+    if context["confirmed_rejection"]:
+        conclusion = "失败"
+    elif inferred_unknown or (overall_status == "UNKNOWN_OUTCOME" and cancel != "通过"):
         conclusion = "未知"
     elif overall_status == "UNKNOWN_OUTCOME" and cancel == "通过":
         conclusion = "警告"

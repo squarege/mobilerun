@@ -8,6 +8,12 @@ from mobilerun.macro.state import clickable_selector_target, normalize_ui_state
 
 _POLL_INTERVAL = 0.25
 
+# One full accessibility snapshot of the broker app's home feed is ~130 KB and
+# crosses the adb tunnel; under morning load a single RPC can take well over 4 s.
+# Cap each call well below the readiness window so a slow-but-successful dump is
+# still usable instead of burning the whole window on repeated 4 s timeouts.
+_STATE_CALL_TIMEOUT_S = 10.0
+
 # A single transient Portal snapshot stall (e.g. right after a cold app launch)
 # can fail the whole readiness window even though the selector is present. Retry
 # a bounded number of times so a momentary RPC hang does not hard-block a guarded
@@ -36,7 +42,7 @@ async def wait_for_tap_target(driver, action, policy, state_threshold, _attempt=
     reason = "no fresh Portal observation"
     while (remaining := deadline - loop.time()) > 0:
         try:
-            raw = await asyncio.wait_for(portal.get_state(), min(remaining, 4.0))
+            raw = await asyncio.wait_for(portal.get_state(), min(remaining, _STATE_CALL_TIMEOUT_S))
         except Exception as exc:
             reason = f"Portal observation failed ({type(exc).__name__})"
         else:

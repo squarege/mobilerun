@@ -737,7 +737,10 @@ class ExternalNotifier:
             "sent": False,
         }
         if not self.enabled:
-            logger.info("🔕 Notifier disabled; preview recorded: %s", message.splitlines()[0])
+            logger.info(
+                "🔕 Notifier disabled; preview recorded: %s",
+                message.splitlines()[0] if message else f"<image:{Path(image_path).name if image_path else None}>",
+            )
             self._record_preview(preview_dir, record)
             return record
         if not groups and not users:
@@ -879,6 +882,20 @@ def _has_high_risk_attempt(run_dir: Optional[str]) -> bool:
             action = evt.get("action") or {}
             if action.get("risk") == "high":
                 return True
+    return False
+
+
+def _place_tap_observation_blocked(run_dir: Optional[str]) -> bool:
+    """True iff place blocked before any controls because a guarded tap never got a Portal snapshot."""
+    for evt in _journal_events(run_dir):
+        if evt.get("event") != "tap_readiness_blocked":
+            continue
+        reason = str(evt.get("reason") or "")
+        if any(
+            marker in reason
+            for marker in ("Portal observation failed", "Portal returned a degraded observation")
+        ):
+            return True
     return False
 
 
@@ -1148,6 +1165,7 @@ class ScheduleRunner:
         allow_draft: bool,
         timeout_s: int,
         trigger: dict[str, Any],
+        driver_box: Optional[dict[str, Any]] = None,
     ):
         return await asyncio.wait_for(
             self.registry.run(
@@ -1157,6 +1175,7 @@ class ScheduleRunner:
                 on_divergence=on_divergence,
                 allow_draft=allow_draft,
                 trigger=trigger,
+                driver_box=driver_box,
             ),
             timeout=timeout_s,
         )
@@ -1647,6 +1666,7 @@ class ScheduleRunner:
         timeout_s = int(stage_cfg.get("per_broker_timeout_s", 60))
         started_at = time.time()
         alerts: list[str] = []
+        driver_box: dict[str, Any] = {}
         for bid in broker_ids:
             bname = batch["brokers"][bid]["broker_name"]
             profile = profiles.get(bid)
@@ -1666,6 +1686,7 @@ class ScheduleRunner:
                         allow_draft=allow_draft,
                         timeout_s=timeout_s,
                         trigger={"type": "schedule", "schedule_id": sid, "stage": "login", "date": day_iso},
+                        driver_box=driver_box,
                     )
                     rec = {
                         "status": res.status,
@@ -1727,21 +1748,40 @@ class ScheduleRunner:
         wf_id = stage_cfg["workflow_id"]
         timeout_s = int(stage_cfg.get("per_broker_timeout_s", 150))
         on_div = stage_cfg.get("on_divergence", "recover")
+        defer_blocked_once = bool(stage_cfg.get("defer_blocked_once", True))
         started_at = time.time()
         alerts: list[str] = []
+        driver_box: dict[str, Any] = {}
 
-        for bid in broker_ids:
+        queue: list[str] = list(broker_ids)
+        deferred_once: set[str] = set()
+        while queue:
+            bid = queue.pop(0)
             if cutoff_dt is not None and datetime.now(cutoff_dt.tzinfo) >= cutoff_dt:
-                batch["brokers"][bid]["place"] = {
-                    "status": "WINDOW_MISSED",
-                    "placed": False,
-                    "failure_reason": f"达到盘前下单截止时间 {stage_cfg.get('cutoff')}",
-                    "finished_at": time.time(),
-                }
-                alerts.append(f"{batch['brokers'][bid]['broker_name']}: 达到截止时间跳过下单")
+                remaining = [bid, *queue]
+                for rem_id in remaining:
+                    rem_name = batch["brokers"][rem_id]["broker_name"]
+                    if rem_id in deferred_once:
+                        # Retry never got a slot: keep the earlier BLOCKED record, but alert.
+                        alerts.append(f"{rem_name}: 达到截止时间，未完成下单重试")
+                        continue
+                    batch["brokers"][rem_id]["place"] = {
+                        "status": "WINDOW_MISSED",
+                        "placed": False,
+                        "failure_reason": f"达到盘前下单截止时间 {stage_cfg.get('cutoff')}",
+                        "finished_at": time.time(),
+                    }
+                    alerts.append(f"{rem_name}: 达到截止时间跳过下单")
                 self.store.write_batch(sid, day_iso, batch)
-                continue
+                logger.error(
+                    "🛑 [Stage 1 下单] 达到截止时间 %s，剩余 %d 家未下单：%s",
+                    stage_cfg.get("cutoff"),
+                    len(remaining),
+                    ", ".join(remaining),
+                )
+                break
 
+            bname = batch["brokers"][bid]["broker_name"]
             profile = profiles.get(bid)
             if not profile:
                 batch["brokers"][bid]["place"] = {
@@ -1755,7 +1795,7 @@ class ScheduleRunner:
                 continue
 
             params = {**profile, "broker_id": bid}
-            logger.info("📌 [Stage 1 下单] 开始 %s (%s)", params.get("broker_name", bid), bid)
+            logger.info("📌 [Stage 1 下单] 开始 %s (%s)", bname, bid)
             try:
                 res = await self._run_single_workflow(
                     wf_id,
@@ -1765,6 +1805,7 @@ class ScheduleRunner:
                     allow_draft=allow_draft,
                     timeout_s=timeout_s,
                     trigger={"type": "schedule", "schedule_id": sid, "stage": "place", "date": day_iso},
+                    driver_box=driver_box,
                 )
                 run_dir = res.details.get("run_dir")
                 placed = bool(
@@ -1772,10 +1813,40 @@ class ScheduleRunner:
                     or res.status == "UNKNOWN_OUTCOME"
                     or _has_high_risk_attempt(run_dir)
                 )
+                if (
+                    not res.success
+                    and defer_blocked_once
+                    and bid not in deferred_once
+                    and not placed
+                    and _place_tap_observation_blocked(run_dir)
+                    and (
+                        cutoff_dt is None
+                        or (cutoff_dt - datetime.now(cutoff_dt.tzinfo)).total_seconds() > 20
+                    )
+                ):
+                    deferred_once.add(bid)
+                    queue.append(bid)
+                    batch["brokers"][bid]["place"] = {
+                        "status": "DEFERRED_ONCE",
+                        "success": False,
+                        "placed": False,
+                        "deferred": True,
+                        "run_id": res.details.get("run_id"),
+                        "run_dir": run_dir,
+                        "failure_reason": "等待交易入口 Portal 快照超时（未点击任何控件），已移至队尾稍后重试一次",
+                        "finished_at": time.time(),
+                    }
+                    self.store.write_batch(sid, day_iso, batch)
+                    logger.warning(
+                        "⏳ [Stage 1 下单] %s 交易入口快照超时（未点击），移至队尾稍后重试一次", bname
+                    )
+                    continue
+
                 rec = {
                     "status": res.status,
                     "success": res.success,
                     "placed": placed,
+                    "deferred": bid in deferred_once,
                     "run_id": res.details.get("run_id"),
                     "run_dir": run_dir,
                     "failure_reason": res.failure_reason,
@@ -1786,6 +1857,7 @@ class ScheduleRunner:
                     "status": "UNKNOWN_OUTCOME",
                     "success": False,
                     "placed": True,  # Conservative: might have tapped buy before timeout.
+                    "deferred": bid in deferred_once,
                     "failure_reason": f"下单阶段超时 ({timeout_s}s)",
                     "finished_at": time.time(),
                 }
@@ -1794,6 +1866,7 @@ class ScheduleRunner:
                     "status": "FAILED",
                     "success": False,
                     "placed": False,
+                    "deferred": bid in deferred_once,
                     "failure_reason": f"{type(exc).__name__}: {exc}",
                     "finished_at": time.time(),
                 }
@@ -1801,7 +1874,7 @@ class ScheduleRunner:
             self.store.write_batch(sid, day_iso, batch)
             if not rec.get("success"):
                 alerts.append(
-                    f"{batch['brokers'][bid]['broker_name']}: {rec['status']} ({rec.get('failure_reason') or '无详情'})"
+                    f"{bname}: {rec['status']} ({rec.get('failure_reason') or '无详情'})"
                 )
 
         stage_status = "SUCCESS" if not alerts else "PARTIAL_OR_FAILED"
@@ -1875,6 +1948,7 @@ class ScheduleRunner:
         urgent_alerts: list[str] = []
         paused_brokers: list[str] = []
         first_shot: Optional[Path] = None
+        driver_box: dict[str, Any] = {}
 
         while queue:
             bid = queue.pop(0)
@@ -1923,6 +1997,7 @@ class ScheduleRunner:
                     allow_draft=allow_draft,
                     timeout_s=timeout_s,
                     trigger={"type": "schedule", "schedule_id": sid, "stage": "cancel", "date": day_iso},
+                    driver_box=driver_box,
                 )
                 run_dir = res.details.get("run_dir")
                 if (
@@ -2058,6 +2133,7 @@ class ScheduleRunner:
         timeout_s = int(stage_cfg.get("per_broker_timeout_s", 120))
         on_div = stage_cfg.get("on_divergence", "recover")
         started_at = time.time()
+        driver_box: dict[str, Any] = {}
 
         for bid in broker_ids:
             bentry = batch["brokers"][bid]
@@ -2084,6 +2160,7 @@ class ScheduleRunner:
                     allow_draft=allow_draft,
                     timeout_s=timeout_s,
                     trigger={"type": "schedule", "schedule_id": sid, "stage": "verify", "date": day_iso},
+                    driver_box=driver_box,
                 )
                 bentry["verify"] = {
                     "status": res.status,
@@ -2190,16 +2267,29 @@ class ScheduleRunner:
         if abnormal_lines:
             summary_msg += "\n" + "\n".join(abnormal_lines)
 
-        await notifier.send(
-            # Normal (SUCCESS) runs push the summary image only — the image
-            # already carries the counts/table/notes, so the text summary is
-            # redundant. Abnormal runs still send the text alert so failures/
-            # 未知 outcomes are not missed.
-            message="" if stage_status == "SUCCESS" else summary_msg,
-            image_path=report_png if report_png.exists() else None,
-            alert=(stage_status != "SUCCESS"),
-            preview_dir=self._preview_dir(sid, day_iso),
-        )
+        # Always push the summary image to the summary route, even when the
+        # run is abnormal: alerts use a separate route (often a personal email
+        # that does not accept images), so sending the image as an alert used
+        # to silently fail and the summary group got nothing. Abnormal runs
+        # additionally send the text alert to the alert route.
+        preview_dir = self._preview_dir(sid, day_iso)
+        image_path = report_png if report_png.exists() else None
+        if image_path is not None:
+            await notifier.send(
+                message="",
+                image_path=image_path,
+                alert=False,
+                preview_dir=preview_dir,
+            )
+        else:
+            logger.warning("⚠️ 巡检汇总图片不存在，无法推送图片：%s", report_png)
+        if stage_status != "SUCCESS":
+            await notifier.send(
+                message=summary_msg,
+                image_path=None,
+                alert=True,
+                preview_dir=preview_dir,
+            )
         return {
             "status": stage_status,
             "stage": "verify",

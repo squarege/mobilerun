@@ -71,6 +71,39 @@ def test_unready_trade_entry_times_out_without_tap_or_ai(blocked):
     driver.tap.assert_not_awaited()
 
 
+def test_slow_portal_snapshot_inside_call_cap_is_still_accepted(monkeypatch):
+    # Morning load pushed a ~130 KB home-feed snapshot past the old 4 s call cap;
+    # a slow-but-successful dump must be usable within the readiness window.
+    from mobilerun.macro import tap_readiness
+
+    assert tap_readiness._STATE_CALL_TIMEOUT_S >= 8.0
+    monkeypatch.setattr(tap_readiness, "_STATE_CALL_TIMEOUT_S", 0.6)
+
+    async def slow_state():
+        await asyncio.sleep(0.35)
+        return tree()
+
+    driver = SimpleNamespace(
+        portal=SimpleNamespace(get_state=AsyncMock(side_effect=slow_state)),
+        tap=AsyncMock(return_value=True),
+        get_ui_tree=AsyncMock(return_value=tree()),
+    )
+    player = MacroPlayer(
+        action_set=resolve_capabilities(["broker_inspection"]),
+        on_mismatch="recover",
+        recovery_runner=AsyncMock(side_effect=AssertionError("must not bypass guarded entry")),
+        delay_between_actions=0,
+    )
+    player.driver = driver
+    macro = {"macro_schema_version": MACRO_SCHEMA_VERSION, "actions": [
+        {"action_type": "tap_selector", "selector": SELECTOR, "target_ready_seconds": 3},
+    ]}
+    result = asyncio.run(player.replay_macro_result(macro))
+
+    assert result.success, result.failure_reason
+    driver.tap.assert_awaited_once_with(630, 2270)
+
+
 def test_normal_workflow_does_not_use_broker_readiness_rules():
     result, driver = run_replay([], seconds=0.04, capability=False)
 

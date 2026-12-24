@@ -41,6 +41,50 @@ from mobilerun.tools.ui.provider import AndroidStateProvider
 
 logger = logging.getLogger(__name__)
 
+
+async def replay_driver_healthy(driver: Any, timeout: float = 2.0) -> bool:
+    """Cheap liveness probe for a driver being reused across workflow runs."""
+    if driver is None or not getattr(driver, "_connected", False):
+        return False
+    portal = getattr(driver, "portal", None)
+    if portal is None:
+        return False
+    try:
+        result = await asyncio.wait_for(portal.ping(), timeout=timeout)
+    except Exception:
+        return False
+    return isinstance(result, dict) and result.get("status") == "success"
+
+
+def summarize_observed_state(state: Optional[Dict[str, Any]], limit: int = 12) -> Dict[str, Any]:
+    """Compact, redacted screen digest for logs/journals when no screenshot is taken."""
+    if not isinstance(state, dict):
+        return {}
+    safe = redact(state)
+    phone = safe.get("phone_state") or {}
+    texts: list[str] = []
+    nodes = safe.get("nodes") or []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        raw = node.get("text") or node.get("content_description") or ""
+        text = " ".join(str(raw).split())
+        if not text or text.startswith("android.") or text == node.get("resource_id"):
+            continue
+        if text.startswith("com.") and ":" in text:
+            continue
+        if text not in texts:
+            texts.append(text[:40])
+        if len(texts) >= limit:
+            break
+    return {
+        "package": phone.get("package"),
+        "activity": phone.get("activity"),
+        "node_count": len(nodes),
+        "texts": texts,
+    }
+
+
 class MacroPlayer:
     """
     A class for loading and replaying Mobilerun macro sequences.
@@ -71,6 +115,8 @@ class MacroPlayer:
         recovery_memory_path: Optional[str] = None,
         workflow_context: Optional[Dict[str, Any]] = None,
         action_set: ActionSet | None = None,
+        driver: AndroidDriver | None = None,
+        capture_step_screenshots: bool = True,
     ):
         """
         Initialize the MacroPlayer.
@@ -78,6 +124,10 @@ class MacroPlayer:
         Args:
             device_serial: Serial number of the target device. If None, uses ANDROID_SERIAL or the only connected device.
             delay_between_actions: Delay in seconds between each action (default: 1.0s)
+            driver: Optional already-connected driver to reuse (e.g. across brokers in one scheduler stage).
+            capture_step_screenshots: When False, ordinary pre/post observations only persist
+                the state snapshot and an observed-summary log; screenshots are kept for
+                evidence_role post observations and for failure/divergence diagnostics.
         """
         self.device_serial = device_serial
         self.delay_between_actions = delay_between_actions
@@ -110,63 +160,67 @@ class MacroPlayer:
         self.last_divergence: Optional[Dict[str, Any]] = None
         self.state_provider = None
         self._auto_state_provider = False
-        self.driver: AndroidDriver | None = None
+        self.driver: AndroidDriver | None = driver
+        self.capture_step_screenshots = bool(capture_step_screenshots)
         self.manual_review_reason: str | None = None
         self.credential_manager = None
         self._credential_load_error: Optional[str] = None
 
     async def _initialize_driver(self) -> AndroidDriver:
-        """Initialize AndroidDriver for the target device."""
-        if self.driver is None:
-            # Guarded taps read the live Portal tree repeatedly during startup.
-            # Prefer the TCP observation path for runs that use these guards.
-            use_tcp = bool(self.tap_readiness)
-            self.driver = AndroidDriver(serial=self.device_serial, use_tcp=use_tcp)
-            await self.driver.connect()
-            # Real devices fall asleep after a short idle (screen_off_timeout
-            # is commonly 30min), which drops the adb transport and hangs the
-            # first action on a dead shell. Wake the screen if it is off and
-            # pin stay-awake so a run never stalls on a sleeping device.
-            await self._wake_device_if_asleep()
-            if getattr(self.driver, "portal", None) is None:
-                # The Portal HTTP server may not be listening yet (e.g. the
-                # accessibility service was just (re)enabled or the app was
-                # killed). Launch the app, give it a moment, then reconnect;
-                # without Portal, state falls back to flaky uiautomator dumps.
-                try:
-                    device = getattr(self.driver, "device", None)
-                    if device is not None:
-                        await device.shell("monkey -p com.mobilerun.portal 1")
-                        await asyncio.sleep(5.0)
-                except Exception:
-                    logger.debug("Portal app launch attempt failed", exc_info=True)
-                retry_driver = AndroidDriver(serial=self.device_serial, use_tcp=use_tcp)
-                try:
-                    await retry_driver.connect()
-                    if getattr(retry_driver, "portal", None) is not None:
-                        self.driver = retry_driver
-                        if self.app_package and getattr(self.driver, "device", None) is not None:
-                            await self.driver.device.shell(f"monkey -p {self.app_package} 1")
-                            await asyncio.sleep(1.0)
-                except Exception:
-                    logger.debug("Portal retry connect failed", exc_info=True)
-            if self.app_package and getattr(self.driver, "device", None) is not None:
-                await self.driver.device.shell(f"monkey -p {self.app_package} 1")
-                await asyncio.sleep(1.0)
-            if self.driver.portal is not None:
-                logger.info(
-                    f"🤖 Initialized driver for device: {self.device_serial} (Portal)"
-                )
-            else:
-                logger.warning(
-                    f"🤖 Initialized driver for device: {self.device_serial} "
-                    "(ADB-only; Portal unavailable)"
-                )
+        """Initialize AndroidDriver for the target device (or reuse an injected one)."""
+        if self.driver is not None:
+            ensure = getattr(self.driver, "ensure_connected", None)
+            if ensure is not None:
+                await ensure()
+            return self.driver
+        # Guarded taps read the live Portal tree repeatedly during startup.
+        # Prefer the TCP observation path for runs that use these guards.
+        use_tcp = bool(self.tap_readiness)
+        driver = AndroidDriver(serial=self.device_serial, use_tcp=use_tcp)
+        await driver.connect()
+        # Real devices fall asleep after a short idle (screen_off_timeout
+        # is commonly 30min), which drops the adb transport and hangs the
+        # first action on a dead shell. Wake the screen if it is off and
+        # pin stay-awake so a run never stalls on a sleeping device.
+        await self._wake_device_if_asleep(driver=driver)
+        if getattr(driver, "portal", None) is None:
+            # The Portal HTTP server may not be listening yet (e.g. the
+            # accessibility service was just (re)enabled or the app was
+            # killed). Launch the app, give it a moment, then reconnect;
+            # without Portal, state falls back to flaky uiautomator dumps.
+            try:
+                device = getattr(driver, "device", None)
+                if device is not None:
+                    await device.shell("monkey -p com.mobilerun.portal 1")
+                    await asyncio.sleep(5.0)
+            except Exception:
+                logger.debug("Portal app launch attempt failed", exc_info=True)
+            retry_driver = AndroidDriver(serial=self.device_serial, use_tcp=use_tcp)
+            try:
+                await retry_driver.connect()
+                if getattr(retry_driver, "portal", None) is not None:
+                    driver = retry_driver
+            except Exception:
+                logger.debug("Portal retry connect failed", exc_info=True)
+        self.driver = driver
+        if self.app_package and getattr(self.driver, "device", None) is not None:
+            await self.driver.device.shell(f"monkey -p {self.app_package} 1")
+            await asyncio.sleep(1.0)
+        if self.driver.portal is not None:
+            logger.info(
+                f"🤖 Initialized driver for device: {self.device_serial} (Portal)"
+            )
+        else:
+            logger.warning(
+                f"🤖 Initialized driver for device: {self.device_serial} "
+                "(ADB-only; Portal unavailable)"
+            )
         return self.driver
 
-    async def _wake_device_if_asleep(self) -> None:
+    async def _wake_device_if_asleep(self, driver=None) -> None:
         """Wake the device only when its screen is off, then pin stay-awake."""
-        device = getattr(self.driver, "device", None)
+        driver = driver if driver is not None else self.driver
+        device = getattr(driver, "device", None)
         if device is None:
             return
         try:
@@ -428,15 +482,20 @@ class MacroPlayer:
         return str(path.relative_to(self.artifacts_dir.parent))
 
     async def _capture_artifacts(
-        self, step_index: int, phase: str, state: Optional[Dict[str, Any]]
+        self,
+        step_index: int,
+        phase: str,
+        state: Optional[Dict[str, Any]],
+        *,
+        capture_screenshot: bool = True,
     ) -> Dict[str, str]:
-        """Persist a state and screenshot without making artifact failure fatal."""
+        """Persist a state and (optionally) screenshot without making artifact failure fatal."""
         artifacts: Dict[str, str] = {}
         if state is not None:
             snapshot_path = self._write_snapshot(step_index, phase, state)
             if snapshot_path:
                 artifacts["state_path"] = snapshot_path
-        if self.artifacts_dir is None:
+        if self.artifacts_dir is None or not capture_screenshot:
             return artifacts
         try:
             driver = await self._initialize_driver()
@@ -452,6 +511,37 @@ class MacroPlayer:
             artifacts["screenshot_error"] = str(exc)
             logger.debug("Could not capture %s artifact for step %s: %s", phase, step_index + 1, exc)
         return artifacts
+
+    def _should_capture_step_screenshot(self, action: Dict[str, Any], phase: str) -> bool:
+        if self.capture_step_screenshots:
+            return True
+        # Evidence screenshots stay on (audit report embeds them); everything else
+        # is recorded as state snapshot + observed-summary log instead.
+        return phase == "post" and bool(action.get("evidence_role"))
+
+    def _log_observation(
+        self,
+        step_number: int,
+        total_steps: int,
+        phase: str,
+        summary: Dict[str, Any],
+        artifacts: Dict[str, str],
+        captured_screenshot: bool,
+    ) -> None:
+        texts = summary.get("texts") or []
+        state_path = artifacts.get("state_path")
+        logger.info(
+            "👁️ Step %s/%s %s观测%s：pkg=%s activity=%s nodes=%s 文本=%s%s",
+            step_number,
+            total_steps,
+            "前置" if phase == "pre" else "后置",
+            "" if captured_screenshot else "（未截图，仅记录快照摘要）",
+            summary.get("package") or "—",
+            summary.get("activity") or "—",
+            summary.get("node_count", 0),
+            "、".join(texts[:8]) or "—",
+            f" 快照={state_path}" if state_path else "",
+        )
 
     async def capture_interruption(self, status: str, reason: str | None = None) -> Optional[str]:
         """Capture the device screen when a run stops before normal completion."""
@@ -680,7 +770,19 @@ class MacroPlayer:
                         action.get("pre_state"), step_number, action=action
                     )
                 if state_matched:
-                    artifacts = await self._capture_artifacts(step_index, "pre", current_state)
+                    capture_shot = self._should_capture_step_screenshot(action, "pre")
+                    artifacts = await self._capture_artifacts(
+                        step_index, "pre", current_state, capture_screenshot=capture_shot
+                    )
+                    summary = summarize_observed_state(current_state)
+                    self._log_observation(
+                        step_number,
+                        result.total_steps,
+                        "pre",
+                        summary,
+                        artifacts,
+                        "screenshot_path" in artifacts,
+                    )
                     self.journal.append(
                         "observation",
                         index=step_index,
@@ -688,6 +790,8 @@ class MacroPlayer:
                         phase="pre",
                         match_score=match_result.score if match_result else None,
                         match_reason=match_result.reason if match_result else None,
+                        observed_summary=summary,
+                        screenshot_skipped=not capture_shot,
                         **artifacts,
                     )
                     break
@@ -926,11 +1030,23 @@ class MacroPlayer:
                 side_effect_executed = True
 
             post_state = action.get("post_state")
+            capture_post_shot = self._should_capture_step_screenshot(action, "post")
             if post_state:
                 verified, observed, post_match = await self.wait_for_pre_state(
                     post_state, step_number
                 )
-                artifacts = await self._capture_artifacts(step_index, "post", observed)
+                artifacts = await self._capture_artifacts(
+                    step_index, "post", observed, capture_screenshot=capture_post_shot
+                )
+                summary = summarize_observed_state(observed)
+                self._log_observation(
+                    step_number,
+                    result.total_steps,
+                    "post",
+                    summary,
+                    artifacts,
+                    "screenshot_path" in artifacts,
+                )
                 self.journal.append(
                     "observation",
                     index=step_index,
@@ -939,6 +1055,8 @@ class MacroPlayer:
                     match_score=post_match.score if post_match else None,
                     match_reason=post_match.reason if post_match else None,
                     verified=verified,
+                    observed_summary=summary,
+                    screenshot_skipped=not capture_post_shot,
                     **artifacts,
                 )
             else:
@@ -950,17 +1068,34 @@ class MacroPlayer:
                         "Could not observe post-state for step %s: %s", step_number, exc
                     )
                 artifacts = await self._capture_artifacts(
-                    step_index, "post", observed
+                    step_index, "post", observed, capture_screenshot=capture_post_shot
+                )
+                summary = summarize_observed_state(observed)
+                self._log_observation(
+                    step_number,
+                    result.total_steps,
+                    "post",
+                    summary,
+                    artifacts,
+                    "screenshot_path" in artifacts,
                 )
                 self.journal.append(
                     "observation",
                     index=step_index,
                     step=step_number,
                     phase="post",
+                    observed_summary=summary,
+                    screenshot_skipped=not capture_post_shot,
                     **artifacts,
                 )
             if post_state:
                 if not verified:
+                    if "screenshot_path" not in artifacts:
+                        # Keep a diagnostic screenshot when a postcondition fails.
+                        artifacts = {
+                            **artifacts,
+                            **await self._capture_artifacts(step_index, "divergence", observed),
+                        }
                     reason = post_match.reason if post_match else "postcondition failed"
                     self.last_divergence = {
                         "step": step_number, "step_index": step_index, "action_type": action_type,

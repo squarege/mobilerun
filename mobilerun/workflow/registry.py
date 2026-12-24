@@ -23,7 +23,7 @@ from mobilerun.macro.action_spec import action_name, is_high_risk_action
 from mobilerun.macro.branches import BRANCH_ACTION, compile_branches
 from mobilerun.macro.contracts import RunResult
 from mobilerun.macro.recovery_context import redact, step_intent
-from mobilerun.macro.replay import MacroPlayer
+from mobilerun.macro.replay import MacroPlayer, replay_driver_healthy
 from mobilerun.macro.state import MACRO_SCHEMA_VERSION
 from mobilerun.workflow.report import generate_report
 from mobilerun.workflow.run_paths import (
@@ -381,6 +381,7 @@ class WorkflowRegistry:
         expected_revision: str | None = None,
         studio_trial: bool = False,
         trigger: Optional[Dict[str, Any]] = None,
+        driver_box: Optional[Dict[str, Any]] = None,
     ) -> RunResult:
         if run_id is not None and not _SAFE_ID.fullmatch(run_id):
             raise ValueError("Invalid run ID.")
@@ -478,9 +479,21 @@ class WorkflowRegistry:
             except FileExistsError as exc:
                 raise ValueError(f"Run directory has already been used: {run_dir}") from exc
             policy = metadata.get("policy") or {}
+            reused_driver = None
+            if driver_box is not None:
+                candidate = driver_box.get("driver")
+                if candidate is not None:
+                    if await replay_driver_healthy(candidate):
+                        reused_driver = candidate
+                        logger.info("♻️ 复用阶段共享 Portal 连接（跳过重新连接与启动 app）")
+                    else:
+                        logger.warning("⚠️ 阶段共享 Portal 连接健康检查失败，重新建立连接")
+                        driver_box.pop("driver", None)
             player = MacroPlayer(
                 device_serial=device_serial,
                 action_set=action_set,
+                driver=reused_driver,
+                capture_step_screenshots=bool(policy.get("capture_step_screenshots", True)),
                 delay_between_actions=float(policy.get("delay_between_actions", 1.0)),
                 on_mismatch=on_divergence or policy.get("on_divergence", "stop"),
                 provider=provider,
@@ -611,6 +624,9 @@ class WorkflowRegistry:
                     error_reason,
                 )
                 raise
+            finally:
+                if driver_box is not None and player.driver is not None:
+                    driver_box["driver"] = player.driver
             if player.last_divergence is not None:
                 journal_events = self._read_journal(Path(run_dir / "journal.jsonl"))
                 recovery_actions = [

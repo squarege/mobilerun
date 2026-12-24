@@ -129,3 +129,109 @@ def test_validate_rejects_missing_pre_state(tmp_path):
     assert any("pre_state" in error for error in report.errors)
     with pytest.raises(ValueError, match="validation"):
         registry.activate("unsafe", version=1)
+
+
+class _FakePortal:
+    def __init__(self, healthy=True):
+        self.healthy = healthy
+        self.pings = 0
+
+    async def ping(self):
+        self.pings += 1
+        if not self.healthy:
+            raise RuntimeError("portal down")
+        return {"status": "success"}
+
+
+class _FakeDriver:
+    def __init__(self, healthy=True):
+        self._connected = True
+        self.portal = _FakePortal(healthy)
+
+
+def _activate_workflow_with_policy(tmp_path, policy):
+    source = tmp_path / "macro.json"
+    _write_macro(source)
+    registry = WorkflowRegistry(tmp_path / "workflows")
+    registry.import_macro(source, workflow_id="light", name="Light")
+    meta_path = tmp_path / "workflows" / "light" / "versions" / "0001" / "workflow.json"
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    metadata["policy"].update(policy)
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+    registry.activate("light", version=1)
+    return registry
+
+
+def test_registry_reuses_healthy_driver_across_runs_and_passes_policy(tmp_path, monkeypatch):
+    registry = _activate_workflow_with_policy(
+        tmp_path,
+        {"delay_between_actions": 0, "capture_step_screenshots": False},
+    )
+    shared = _FakeDriver()
+    seen = []
+
+    async def fake_replay(self, macro):
+        seen.append(
+            {
+                "driver": self.driver,
+                "delay": self.delay_between_actions,
+                "screenshots": self.capture_step_screenshots,
+            }
+        )
+        if self.driver is None:
+            self.driver = _FakeDriver()
+        return RunResult(status="MACRO_SUCCESS")
+
+    monkeypatch.setattr(MacroPlayer, "replay_macro_result", fake_replay)
+    box: dict = {}
+    first = asyncio.run(registry.run("light", device_serial="dev", driver_box=box))
+    assert first.success
+    assert seen[0]["driver"] is None
+    assert seen[0]["delay"] == 0.0
+    assert seen[0]["screenshots"] is False
+    created = box["driver"]
+    assert created is not None and created is not shared
+
+    second = asyncio.run(registry.run("light", device_serial="dev", driver_box=box))
+    assert second.success
+    assert seen[1]["driver"] is created
+    assert created.portal.pings == 1
+    assert box["driver"] is created
+
+
+def test_registry_drops_unhealthy_shared_driver_and_reconnects(tmp_path, monkeypatch):
+    registry = _activate_workflow_with_policy(tmp_path, {})
+    stale = _FakeDriver(healthy=False)
+    seen = []
+
+    async def fake_replay(self, macro):
+        seen.append(self.driver)
+        if self.driver is None:
+            self.driver = _FakeDriver()
+        return RunResult(status="MACRO_SUCCESS")
+
+    monkeypatch.setattr(MacroPlayer, "replay_macro_result", fake_replay)
+    box = {"driver": stale}
+    result = asyncio.run(registry.run("light", device_serial="dev", driver_box=box))
+
+    assert result.success
+    assert seen[0] is None
+    assert stale.portal.pings == 1
+    assert box["driver"] is not stale and box["driver"] is not None
+
+
+def test_replay_driver_healthy_checks_connection_and_ping():
+    from mobilerun.macro.replay import replay_driver_healthy
+
+    assert asyncio.run(replay_driver_healthy(None)) is False
+    disconnected = _FakeDriver()
+    disconnected._connected = False
+    assert asyncio.run(replay_driver_healthy(disconnected)) is False
+    assert disconnected.portal.pings == 0
+
+    healthy = _FakeDriver()
+    assert asyncio.run(replay_driver_healthy(healthy)) is True
+    assert healthy.portal.pings == 1
+
+    unhealthy = _FakeDriver(healthy=False)
+    assert asyncio.run(replay_driver_healthy(unhealthy)) is False

@@ -168,6 +168,8 @@ def test_three_stage_pipeline_skips_unplaced_defers_unready_and_merges_report(tm
 
     wf_root = tmp_path / "workflows"
     calls: list[tuple[str, str]] = []
+    box_ids: list[tuple[str, int]] = []
+    box_refs: list[dict] = []
     cancel_attempt = {"broker_a": 0}
 
     runner = ScheduleRunner(
@@ -176,11 +178,14 @@ def test_three_stage_pipeline_skips_unplaced_defers_unready_and_merges_report(tm
         preflight_fn=AsyncMock(return_value=(True, [])),
     )
 
-    async def fake_run(workflow_id, *, device, params, on_divergence, allow_draft, timeout_s, trigger):
+    async def fake_run(workflow_id, *, device, params, on_divergence, allow_draft, timeout_s, trigger, driver_box=None):
         bid = params["broker_id"]
         bname = params["broker_name"]
         stage = trigger["stage"]
         calls.append((stage, bid))
+        assert driver_box is not None
+        box_refs.append(driver_box)
+        box_ids.append((stage, id(driver_box)))
 
         if stage == "place" and bid == "broker_a":
             rdir = _write_fake_run(
@@ -281,12 +286,160 @@ def test_three_stage_pipeline_skips_unplaced_defers_unready_and_merges_report(tm
         )
     )
     assert v_res["summary"] == {"passed": 1, "warnings": 0, "failed": 1, "unknown": 0}
+    # One driver box per stage, shared by every broker attempt in that stage.
+    place_boxes = {box for st, box in box_ids if st == "place"}
+    cancel_boxes = {box for st, box in box_ids if st == "cancel"}
+    verify_boxes = {box for st, box in box_ids if st == "verify"}
+    assert len(place_boxes) == len(cancel_boxes) == len(verify_boxes) == 1
+    assert place_boxes.isdisjoint(cancel_boxes) and cancel_boxes.isdisjoint(verify_boxes)
     report_json = json.loads(Path(v_res["report"]["json"]).read_text(encoding="utf-8"))
     by_broker = {row["broker"]: row for row in report_json["rows"]}
     assert by_broker["AlphaBroker"]["conclusion"] == "PASS"
     assert by_broker["AlphaBroker"]["order"] == "通过"
     assert by_broker["AlphaBroker"]["cancel"] == "通过"
     assert by_broker["BetaBroker"]["conclusion"] == "失败"
+    # Abnormal summary: image still goes to the summary route (not the alert
+    # route), while the text alert goes separately to the alert route.
+    preview_path = (
+        wf_root
+        / "_schedules"
+        / "batches"
+        / "2026-06-11"
+        / "morning-check_notify"
+        / "notification_preview.json"
+    )
+    preview = json.loads(preview_path.read_text(encoding="utf-8"))
+    image_entry, alert_entry = preview[-2], preview[-1]
+    assert image_entry["alert"] is False
+    assert image_entry["message"] == ""
+    assert image_entry["groups"] == ["grp-summary"]
+    assert image_entry["image"] and image_entry["image"].endswith(".png")
+    assert alert_entry["alert"] is True
+    assert alert_entry["groups"] == ["grp-alert"]
+    assert alert_entry["image"] is None
+    assert alert_entry["message"].startswith("🛑")
+
+
+def test_place_defers_portal_snapshot_block_once_and_never_defers_after_an_order_tap(tmp_path):
+    profiles = tmp_path / "profiles.yaml"
+    profiles.write_text(
+        yaml.safe_dump(
+            {
+                "brokers": {
+                    "broker_a": {"broker_name": "AlphaBroker", "stock_code": "000001"},
+                    "broker_b": {"broker_name": "BetaBroker", "stock_code": "000001"},
+                    "broker_c": {"broker_name": "GammaBroker", "stock_code": "000001"},
+                }
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    cfg = _sample_schedules_config(profiles, tmp_path / "missing_push.py")
+    cfg["schedules"][0]["brokers"] = ["broker_a", "broker_b", "broker_c"]
+    cfg_path = tmp_path / "schedules.yaml"
+    save_schedules_config(cfg_path, cfg)
+
+    wf_root = tmp_path / "workflows"
+    calls: list[str] = []
+    attempts = {"broker_a": 0}
+
+    runner = ScheduleRunner(
+        wf_root,
+        config_path=cfg_path,
+        preflight_fn=AsyncMock(return_value=(True, [])),
+    )
+
+    async def fake_run(workflow_id, *, device, params, on_divergence, allow_draft, timeout_s, trigger, driver_box=None):
+        bid = params["broker_id"]
+        bname = params["broker_name"]
+        calls.append(bid)
+
+        if bid == "broker_a":
+            attempts["broker_a"] += 1
+            if attempts["broker_a"] == 1:
+                # Portal snapshot never returned while waiting for the 交易 tab.
+                rdir = _write_fake_run(
+                    wf_root / workflow_id / "runs" / "r_place_a_1",
+                    broker_name=bname,
+                    status="BLOCKED",
+                    events=[
+                        {
+                            "event": "tap_readiness_blocked",
+                            "selector": {"resource_id": "com.hexin.plat.android:id/title", "text": "交易"},
+                            "reason": "Portal observation failed (TimeoutError)",
+                        }
+                    ],
+                )
+                return RunResult(
+                    status="BLOCKED",
+                    failure_reason="guarded tap target not ready or tap failed",
+                    details={"run_id": "r_place_a_1", "run_dir": str(rdir)},
+                )
+            rdir = _write_fake_run(
+                wf_root / workflow_id / "runs" / "r_place_a_2",
+                broker_name=bname,
+                status="MACRO_SUCCESS",
+                events=[
+                    {"event": "order_status_verification", "phase": "pending", "verified": True, "observed_statuses": ["已申报"]}
+                ],
+            )
+            return RunResult(status="MACRO_SUCCESS", details={"run_id": "r_place_a_2", "run_dir": str(rdir)})
+
+        if bid == "broker_b":
+            rdir = _write_fake_run(
+                wf_root / workflow_id / "runs" / "r_place_b",
+                broker_name=bname,
+                status="MACRO_SUCCESS",
+                events=[],
+            )
+            return RunResult(status="MACRO_SUCCESS", details={"run_id": "r_place_b", "run_dir": str(rdir)})
+
+        # broker_c: same readiness reason recorded, but a high-risk order tap was already
+        # attempted, so retrying could double-submit.
+        rdir = _write_fake_run(
+            wf_root / workflow_id / "runs" / "r_place_c",
+            broker_name=bname,
+            status="BLOCKED",
+            events=[
+                {
+                    "event": "tap_readiness_blocked",
+                    "selector": {"resource_id": "com.hexin.plat.android:id/title", "text": "交易"},
+                    "reason": "Portal observation failed (TimeoutError)",
+                },
+                {
+                    "event": "step",
+                    "step": 25,
+                    "status": "STARTED",
+                    "action_type": "tap_selector",
+                    "action": {"risk": "high"},
+                },
+            ],
+        )
+        return RunResult(
+            status="BLOCKED",
+            failure_reason="guarded tap target not ready or tap failed",
+            details={"run_id": "r_place_c", "run_dir": str(rdir)},
+        )
+
+    runner._run_single_workflow = fake_run  # type: ignore[method-assign]
+
+    res = asyncio.run(
+        runner.run_schedule(
+            "morning-check",
+            stage="place",
+            enforce_cutoff=False,
+            now_override=datetime(2026, 6, 11, 8, 45, 0, tzinfo=get_timezone("Asia/Shanghai")),
+        )
+    )
+
+    assert res["status"] == "PARTIAL_OR_FAILED"
+    # broker_a is retried once at the tail of the queue; broker_c is never retried.
+    assert calls == ["broker_a", "broker_b", "broker_c", "broker_a"]
+    batch = json.loads((wf_root / "_schedules" / "batches" / "2026-06-11" / "morning-check.json").read_text(encoding="utf-8"))
+    assert batch["brokers"]["broker_a"]["place"]["status"] == "MACRO_SUCCESS"
+    assert batch["brokers"]["broker_a"]["place"]["deferred"] is True
+    assert batch["brokers"]["broker_c"]["place"]["status"] == "BLOCKED"
 
 
 def test_external_notifier_respects_enabled_switch_and_dynamic_loader(tmp_path):
