@@ -158,6 +158,7 @@ class MacroPlayer:
             (self.artifacts_dir / "states").mkdir(parents=True, exist_ok=True)
             (self.artifacts_dir / "screenshots").mkdir(parents=True, exist_ok=True)
         self.last_divergence: Optional[Dict[str, Any]] = None
+        self._last_tap_readiness_reason = ""
         self.state_provider = None
         self._auto_state_provider = False
         self.driver: AndroidDriver | None = driver
@@ -579,11 +580,13 @@ class MacroPlayer:
             logger.warning("⚠️  Unknown or disabled action type: %s", kind)
             return False
         driver = await self._initialize_driver()
+        self._last_tap_readiness_reason = ""
         try:
             if policy := self._tap_readiness_for(action):
                 logger.info("Waiting for selector %s to be ready", policy.selector)
                 point, reason = await wait_for_tap_target(driver, action, policy, self.state_threshold)
                 if point is None:
+                    self._last_tap_readiness_reason = reason
                     logger.warning("Guarded tap target not ready: %s", reason)
                     self.journal.append("tap_readiness_blocked", selector=policy.selector, reason=reason)
                     return False
@@ -925,7 +928,11 @@ class MacroPlayer:
                 # Do not let coordinate-based AI recovery bypass the explicit tap guard.
                 self.journal.append("step", index=step_index, step=step_number,
                                     status="BLOCKED", action_type=action_type)
-                return self._failed_result(result, offset, "guarded tap target not ready or tap failed", status="BLOCKED")
+                readiness_reason = getattr(self, "_last_tap_readiness_reason", "")
+                failure_reason = "guarded tap target not ready or tap failed"
+                if readiness_reason:
+                    failure_reason = f"{failure_reason} ({readiness_reason})"
+                return self._failed_result(result, offset, failure_reason, status="BLOCKED")
             assertion_verdict = getattr(self, "_last_assertion_verdict", None)
             skip_assertion_recovery = (
                 assertion_verdict is not None

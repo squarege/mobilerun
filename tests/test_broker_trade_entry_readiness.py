@@ -110,3 +110,56 @@ def test_normal_workflow_does_not_use_broker_readiness_rules():
     assert result.success
     driver.portal.get_state.assert_not_awaited()
     driver.tap.assert_awaited_once_with(630, 2301)
+
+def test_portal_snapshot_timeout_falls_back_to_adb_without_blocking(monkeypatch):
+    from mobilerun.macro import tap_readiness
+
+    monkeypatch.setattr(tap_readiness, "_ADB_FALLBACK_RESERVE_S", 0.05)
+    driver = SimpleNamespace(
+        portal=SimpleNamespace(get_state=AsyncMock(side_effect=TimeoutError("snapshot"))),
+        tap=AsyncMock(return_value=True),
+        get_ui_tree=AsyncMock(return_value=tree()),
+    )
+    player = MacroPlayer(
+        action_set=resolve_capabilities(["broker_inspection"]),
+        on_mismatch="recover",
+        recovery_runner=AsyncMock(side_effect=AssertionError("must not bypass guarded entry")),
+        delay_between_actions=0,
+    )
+    player.driver = driver
+    macro = {"macro_schema_version": MACRO_SCHEMA_VERSION, "actions": [
+        {"action_type": "tap_selector", "selector": SELECTOR, "target_ready_seconds": 1},
+    ]}
+    result = asyncio.run(player.replay_macro_result(macro))
+
+    assert result.success, result.failure_reason
+    assert driver.portal.get_state.await_count == 1
+    assert driver.get_ui_tree.await_count >= 1
+    driver.tap.assert_awaited_once_with(630, 2270)
+
+
+def test_portal_timeout_and_adb_failure_reports_root_cause(monkeypatch):
+    from mobilerun.macro import tap_readiness
+
+    monkeypatch.setattr(tap_readiness, "_READINESS_RETRY_BACKOFF_S", 0)
+    driver = SimpleNamespace(
+        portal=SimpleNamespace(get_state=AsyncMock(side_effect=TimeoutError("snapshot"))),
+        tap=AsyncMock(return_value=True),
+        get_ui_tree=AsyncMock(side_effect=RuntimeError("uiautomator failed")),
+    )
+    player = MacroPlayer(
+        action_set=resolve_capabilities(["broker_inspection"]),
+        on_mismatch="recover",
+        recovery_runner=AsyncMock(side_effect=AssertionError("must not bypass guarded entry")),
+        delay_between_actions=0,
+    )
+    player.driver = driver
+    macro = {"macro_schema_version": MACRO_SCHEMA_VERSION, "actions": [
+        {"action_type": "tap_selector", "selector": SELECTOR, "target_ready_seconds": 0.05},
+    ]}
+    result = asyncio.run(player.replay_macro_result(macro))
+
+    assert result.status == "BLOCKED"
+    assert "Portal observation failed (TimeoutError)" in result.failure_reason
+    assert "ADB fallback failed" in result.failure_reason
+    driver.tap.assert_not_awaited()

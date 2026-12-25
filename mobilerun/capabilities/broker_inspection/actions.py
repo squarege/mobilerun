@@ -89,13 +89,84 @@ def _state_fingerprint(state: Dict[str, Any]) -> str:
     return json.dumps(values, ensure_ascii=False, sort_keys=True)
 
 
+_PREFIX = "com.hexin.plat.android:id/"
+_KEEP_ONLINE_POPUP_IDS = frozenset(
+    {
+        _PREFIX + "tv_keeplogin_time_title",
+        _PREFIX + "tv_keeplogin_24h",
+        _PREFIX + "tv_keeplogin_3h",
+        _PREFIX + "tv_keeplogin_none",
+        _PREFIX + "tv_keeplogin_tips",
+    }
+)
+_KEEP_ONLINE_OPTION_IDS = {
+    "24h": _PREFIX + "tv_keeplogin_24h",
+    "24": _PREFIX + "tv_keeplogin_24h",
+    "3h": _PREFIX + "tv_keeplogin_3h",
+    "3": _PREFIX + "tv_keeplogin_3h",
+    "none": _PREFIX + "tv_keeplogin_none",
+    "off": _PREFIX + "tv_keeplogin_none",
+    "0": _PREFIX + "tv_keeplogin_none",
+    "不保持在线": _PREFIX + "tv_keeplogin_none",
+}
+
+
+def _keep_online_popup_option(current: Dict[str, Any], option_key: Any):
+    """Return (option_node, popup_visible) for the stay-online duration sheet."""
+    nodes = current.get("nodes", [])
+    if not any(node.get("resource_id") in _KEEP_ONLINE_POPUP_IDS for node in nodes):
+        return None, False
+    normalized = str(option_key or "3h").strip().lower().replace(" ", "")
+    option_id = _KEEP_ONLINE_OPTION_IDS.get(normalized, _PREFIX + "tv_keeplogin_3h")
+    targets = [node for node in nodes if node.get("resource_id") == option_id]
+    if len(targets) == 1:
+        bounds = targets[0].get("bounds") or {}
+        if bounds.get("center_x") is not None and bounds.get("center_y") is not None:
+            return targets[0], True
+    return None, True
+
+
+def _idempotent_cancel_modal_confirm(current: Dict[str, Any]):
+    """Find the benign "already cancelled" confirmation modal, if present."""
+    nodes = current.get("nodes", [])
+    title = next(
+        (node for node in nodes if str(node.get("text") or "").strip() == "撤单失败"),
+        None,
+    )
+    if title is None:
+        return None, None
+    benign = next(
+        (
+            str(node.get("text") or "").strip()
+            for node in nodes
+            if "当前订单已经全部撤单" in str(node.get("text") or "")
+            or "不支持撤单" in str(node.get("text") or "")
+        ),
+        None,
+    )
+    if not benign:
+        return None, None
+    confirms = [node for node in nodes if str(node.get("text") or "").strip() == "确认"]
+    if len(confirms) != 1:
+        return None, benign
+    bounds = confirms[0].get("bounds") or {}
+    if bounds.get("center_x") is None or bounds.get("center_y") is None:
+        return None, benign
+    return confirms[0], benign
+
+
 async def ensure_broker_session(ctx, driver, action, current_state) -> bool:
     """Select and log into a broker when needed, while accepting an existing session."""
     broker_name = str(action.get("broker_name") or "").strip()
     if not broker_name:
         return False
+    keep_online_option = action.get("keep_online_duration") or "3h"
+    keep_login_selected = False
+    popup_taps = 0
+    cancel_modal_taps = 0
 
     async def state():
+        nonlocal keep_login_selected, popup_taps, cancel_modal_taps
         # Wait for semantic navigation evidence, not just a package name
         # or node count: a splash screen and an ANR also have UI nodes.
         deadline = time.monotonic() + min(
@@ -127,6 +198,34 @@ async def ensure_broker_session(ctx, driver, action, current_state) -> bool:
         while True:
             current = await ctx.get_current_state_snapshot()
             nodes = current.get("nodes", [])
+            cancel_confirm, cancel_modal_text = _idempotent_cancel_modal_confirm(current)
+            if cancel_confirm is not None and cancel_modal_taps < 2:
+                bounds = cancel_confirm.get("bounds") or {}
+                await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
+                cancel_modal_taps += 1
+                ctx.journal.append(
+                    "cancel_result_modal",
+                    broker_name=broker_name,
+                    dismissed=True,
+                    idempotent_success=True,
+                    text=cancel_modal_text,
+                )
+                await asyncio.sleep(float(action.get("cancel_result_settle_seconds", 0.4)))
+                continue
+            popup_target, popup_visible = _keep_online_popup_option(current, keep_online_option)
+            if popup_visible and popup_target is not None and popup_taps < 2:
+                bounds = popup_target.get("bounds") or {}
+                await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
+                popup_taps += 1
+                keep_login_selected = True
+                ctx.journal.append(
+                    "keep_online_popup",
+                    broker_name=broker_name,
+                    option=str(keep_online_option),
+                    selected=True,
+                )
+                await asyncio.sleep(float(action.get("keep_online_settle_seconds", 0.3)))
+                continue
             ready_hits = sum(1 for node in nodes if node.get("resource_id") in ready_ids)
             if any(
                 node.get("resource_id") in ready_ids
@@ -396,7 +495,6 @@ async def ensure_broker_session(ctx, driver, action, current_state) -> bool:
             ),
         )
 
-    keep_login_ticked = False
     if password_nodes:
         login_required = True
         secret_id = action.get("secret_id")
@@ -429,8 +527,14 @@ async def ensure_broker_session(ctx, driver, action, current_state) -> bool:
         ):
             bounds = unchecked[0].get("bounds") or {}
             await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
-            keep_login_ticked = True
+            keep_login_selected = True
             await asyncio.sleep(0.3)
+            # Newer app builds open a stay-online duration sheet when the box is
+            # ticked; state() selects the configured option (3h by default)
+            # before we type the password or submit.
+            current = await state()
+            if not current:
+                return False
 
         async def submit_login() -> Optional[Dict[str, Any]]:
             """Type the secret and tap the single visible login control."""
@@ -523,7 +627,7 @@ async def ensure_broker_session(ctx, driver, action, current_state) -> bool:
         broker_name=broker_name,
         selected=logged_in,
         login_required=login_required,
-        keep_login_ticked=keep_login_ticked,
+        keep_login_ticked=keep_login_selected,
     )
     return logged_in
 

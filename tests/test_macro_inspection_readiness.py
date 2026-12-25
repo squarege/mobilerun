@@ -251,7 +251,7 @@ def test_login_focuses_field_and_ticks_keep_online_before_typing(tmp_path):
                           _node("登录", 2000, PREFIX + "keyboard_key_imeaction")]}
     login_btn = {"nodes": [_node("登录", 400, PREFIX + "weituo_btn_login")]}
     logged_in = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
-    player, driver = _player(tmp_path, [login, keyboard, login_btn, logged_in])
+    player, driver = _player(tmp_path, [login, keyboard, keyboard, login_btn, logged_in])
     stub = AsyncMock(return_value="000000")
     player.resolve_secret = stub
     action = {"broker_name": "Example Broker", "secret_id": "s", "session_ready_seconds": 1,
@@ -262,6 +262,90 @@ def test_login_focuses_field_and_ticks_keep_online_before_typing(tmp_path):
     taps = [c.args for c in driver.tap.await_args_list]
     assert taps[:2] == [(105, 320), (105, 1720)]  # focus field, then keep-online box, then type
     driver.input_text.assert_awaited_once()
+    events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    assert any(event.get("event") == "broker_session" and event.get("keep_login_ticked") for event in events)
+
+
+def test_login_selects_keep_online_duration_popup_before_typing(tmp_path):
+    field = _node("请输入交易密码", 300, PREFIX + "weituo_edit_trade_password")
+    login = {"nodes": [_node("Example Broker", 100, PREFIX + "qs_name"), field]}
+    keyboard = {"nodes": [field, {**_node("", 1700, PREFIX + "checked_tv"), "checked": False},
+                          _node("保持在线3小时", 1700, PREFIX + "rtv_keeplogin_tips"),
+                          _node("登录", 2000, PREFIX + "keyboard_key_imeaction")]}
+    popup = {"nodes": [field,
+                       _node("保持在线时间", 600, PREFIX + "tv_keeplogin_time_title"),
+                       _node("24小时", 700, PREFIX + "tv_keeplogin_24h"),
+                       _node("3小时", 800, PREFIX + "tv_keeplogin_3h"),
+                       _node("不保持在线", 900, PREFIX + "tv_keeplogin_none"),
+                       _node("提示", 1000, PREFIX + "tv_keeplogin_tips")]}
+    keyboard_clear = {"nodes": [field,
+                                _node("登录", 2000, PREFIX + "keyboard_key_imeaction")]}
+    login_btn = {"nodes": [_node("登录", 400, PREFIX + "weituo_btn_login")]}
+    logged_in = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
+    player, driver = _player(
+        tmp_path, [login, keyboard, popup, keyboard_clear, login_btn, logged_in]
+    )
+    setattr(player, "resolve_secret", AsyncMock(return_value="000000"))
+    action = {"broker_name": "Example Broker", "secret_id": "s", "session_ready_seconds": 1,
+              "session_poll_seconds": 0, "settle_seconds": 0, "login_settle_seconds": 0,
+              "login_poll_seconds": 0, "login_settle_polls": 1, "login_dialog_retries": 0,
+              "keep_online_settle_seconds": 0}
+
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is True
+    taps = [c.args for c in driver.tap.await_args_list]
+    assert taps[:3] == [(105, 320), (105, 1720), (105, 820)]
+    driver.input_text.assert_awaited_once()
+    events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    assert any(event.get("event") == "keep_online_popup" and event.get("option") == "3h" for event in events)
+
+
+def test_residual_keep_online_popup_is_cleared_before_selecting_broker(tmp_path):
+    popup = {"nodes": [
+        _node("保持在线时间", 600, PREFIX + "tv_keeplogin_time_title"),
+        _node("24小时", 700, PREFIX + "tv_keeplogin_24h"),
+        _node("3小时", 800, PREFIX + "tv_keeplogin_3h"),
+        _node("不保持在线", 900, PREFIX + "tv_keeplogin_none"),
+        _node("提示", 1000, PREFIX + "tv_keeplogin_tips"),
+    ]}
+    logged_in = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
+    player, driver = _player(tmp_path, [popup, logged_in])
+    action = {"broker_name": "Example Broker", "session_ready_seconds": 1,
+              "session_poll_seconds": 0, "settle_seconds": 0,
+              "keep_online_settle_seconds": 0}
+
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is True
+    assert [c.args for c in driver.tap.await_args_list] == [(105, 820)]
+    events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    assert any(event.get("event") == "keep_online_popup" and event.get("selected") for event in events)
+
+
+def test_idempotent_cancel_modal_is_dismissed_before_login(tmp_path):
+    modal = {"nodes": [
+        _node("撤单失败", 500, PREFIX + "dialog_title"),
+        _node("医疗ETF: 当前订单已经全部撤单 ,不支持撤单", 700),
+        _node("确认", 900, PREFIX + "cancel_btn"),
+    ]}
+    field = _node("请输入交易密码", 300, PREFIX + "weituo_edit_trade_password")
+    login = {"nodes": [_node("Example Broker", 100, PREFIX + "qs_name"), field]}
+    keyboard = {"nodes": [field, _node("登录", 2000, PREFIX + "keyboard_key_imeaction")]}
+    login_btn = {"nodes": [_node("登录", 400, PREFIX + "weituo_btn_login")]}
+    logged_in = {"nodes": [_node("Example Broker", 100, PREFIX + "page_title_view")]}
+    player, driver = _player(tmp_path, [modal, login, keyboard, login_btn, logged_in])
+    setattr(player, "resolve_secret", AsyncMock(return_value="000000"))
+    action = {"broker_name": "Example Broker", "secret_id": "s", "session_ready_seconds": 1,
+              "session_poll_seconds": 0, "settle_seconds": 0, "login_settle_seconds": 0,
+              "login_poll_seconds": 0, "login_settle_polls": 1, "login_dialog_retries": 0,
+              "cancel_result_settle_seconds": 0}
+
+    assert asyncio.run(player.replay_action({"action_type": "ensure_broker_session", **action})) is True
+    taps = [c.args for c in driver.tap.await_args_list]
+    assert taps[0] == (105, 920)
+    assert (105, 420) in taps
+    events = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    dismissed = [event for event in events if event.get("event") == "cancel_result_modal"]
+    assert dismissed and dismissed[0]["idempotent_success"] is True
+    assert "当前订单已经全部撤单" in dismissed[0]["text"]
+    assert any(event.get("event") == "broker_session" and event.get("selected") for event in events)
 
 
 def test_cancel_polls_until_cancel_bar_renders(tmp_path):

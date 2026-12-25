@@ -1,10 +1,13 @@
 """Wait for a capability-guarded selector without guessing coordinates or dismissing UI."""
 
 import asyncio
+import logging
 import math
 
 from mobilerun.macro.matcher import compare_states
 from mobilerun.macro.state import clickable_selector_target, normalize_ui_state
+
+logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL = 0.25
 
@@ -13,6 +16,12 @@ _POLL_INTERVAL = 0.25
 # Cap each call well below the readiness window so a slow-but-successful dump is
 # still usable instead of burning the whole window on repeated 4 s timeouts.
 _STATE_CALL_TIMEOUT_S = 10.0
+
+# When Portal's snapshot RPC fails or wedges, a fresh uiautomator dump over ADB
+# is a valid independent observation channel. Keep enough of the readiness
+# window for it after the Portal call cap.
+_ADB_FALLBACK_TIMEOUT_S = 8.0
+_ADB_FALLBACK_RESERVE_S = 3.0
 
 # A single transient Portal snapshot stall (e.g. right after a cold app launch)
 # can fail the whole readiness window even though the selector is present. Retry
@@ -26,7 +35,41 @@ _TRANSIENT_OBSERVATION_MARKERS = (
 )
 
 
-async def wait_for_tap_target(driver, action, policy, state_threshold, _attempt=0):
+def _adb_state_fallback(driver):
+    fallback = getattr(driver, "_get_ui_tree_adb", None)
+    if callable(fallback):
+        return fallback
+    fallback = getattr(driver, "get_ui_tree", None)
+    return fallback if callable(fallback) else None
+
+
+async def _observe_via_adb(fallback, remaining_s):
+    try:
+        raw = await asyncio.wait_for(
+            fallback(), min(max(remaining_s, 0.1), _ADB_FALLBACK_TIMEOUT_S)
+        )
+    except Exception as exc:
+        return None, type(exc).__name__
+    if not isinstance(raw, dict) or raw.get("error") or "a11y_tree" not in raw:
+        return None, "invalid state"
+    return raw, ""
+
+
+async def _recover_portal(driver):
+    if getattr(driver, "device", None) is None:
+        return
+    try:
+        from mobilerun.tools.ui.provider import recover_portal_observation
+
+        await recover_portal_observation(driver)
+        logger.warning("Portal snapshot failed; restarted Portal accessibility/TCP service")
+    except Exception as exc:
+        logger.debug("Portal observation recovery failed: %s", exc)
+
+
+async def wait_for_tap_target(
+    driver, action, policy, state_threshold, _attempt=0, _recovered=False
+):
     try:
         timeout = float(action.get("target_ready_seconds", policy.timeout))
     except (TypeError, ValueError):
@@ -37,15 +80,41 @@ async def wait_for_tap_target(driver, action, policy, state_threshold, _attempt=
     if portal is None:
         return None, "Portal accessibility unavailable"
 
+    adb_fallback = _adb_state_fallback(driver)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     reason = "no fresh Portal observation"
+    prefer_fallback = False
     while (remaining := deadline - loop.time()) > 0:
-        try:
-            raw = await asyncio.wait_for(portal.get_state(), min(remaining, _STATE_CALL_TIMEOUT_S))
-        except Exception as exc:
-            reason = f"Portal observation failed ({type(exc).__name__})"
-        else:
+        raw = None
+        if prefer_fallback and adb_fallback is not None:
+            raw, fallback_error = await _observe_via_adb(adb_fallback, remaining)
+            if raw is None:
+                reason = f"ADB observation failed ({fallback_error})"
+                prefer_fallback = False
+        if raw is None and not prefer_fallback:
+            call_timeout = min(remaining, _STATE_CALL_TIMEOUT_S)
+            if adb_fallback is not None and remaining > _ADB_FALLBACK_RESERVE_S + 0.5:
+                call_timeout = min(call_timeout, remaining - _ADB_FALLBACK_RESERVE_S)
+            try:
+                raw = await asyncio.wait_for(portal.get_state(), max(0.05, call_timeout))
+            except Exception as exc:
+                reason = f"Portal observation failed ({type(exc).__name__})"
+                if not _recovered:
+                    await _recover_portal(driver)
+                    _recovered = True
+                remaining = deadline - loop.time()
+                if adb_fallback is not None and remaining > 0:
+                    raw, fallback_error = await _observe_via_adb(adb_fallback, remaining)
+                    if raw is None:
+                        reason = f"{reason}; ADB fallback failed ({fallback_error})"
+                    else:
+                        prefer_fallback = True
+                        logger.warning(
+                            "Portal observation failed (%s); using ADB uiautomator snapshot",
+                            type(exc).__name__,
+                        )
+        if raw is not None:
             if raw.get("degraded"):
                 reason = "Portal returned a degraded observation"
             else:
@@ -73,6 +142,11 @@ async def wait_for_tap_target(driver, action, policy, state_threshold, _attempt=
         # Give it a fresh window instead of hard-blocking the guarded tap.
         await asyncio.sleep(_READINESS_RETRY_BACKOFF_S)
         return await wait_for_tap_target(
-            driver, action, policy, state_threshold, _attempt=_attempt + 1
+            driver,
+            action,
+            policy,
+            state_threshold,
+            _attempt=_attempt + 1,
+            _recovered=_recovered,
         )
     return None, reason or "readiness timeout expired"

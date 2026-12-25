@@ -290,6 +290,48 @@ def _screenshot_data_uri(run_dir: Path, relative_path: str) -> str | None:
     return f"data:{mime_type};base64,{encoded}"
 
 
+_GUARDED_TAP_REASON = "guarded tap target not ready or tap failed"
+
+
+def _readiness_reason_from_events(events: list[dict[str, Any]]) -> str:
+    for event in reversed(events):
+        if event.get("event") == "tap_readiness_blocked":
+            reason = str(event.get("reason") or "").strip()
+            if reason:
+                return reason
+    return ""
+
+
+def _readable_readiness_reason(reason: str) -> str:
+    if "Portal observation failed (TimeoutError)" in reason:
+        return "Portal 快照超时（TimeoutError）"
+    if "Portal returned a degraded observation" in reason:
+        return "Portal 快照降级"
+    match = re.search(r"Portal observation failed \(([^()]*)\)", reason)
+    if match:
+        return f"Portal 快照读取失败（{match.group(1)}）"
+    return reason
+
+
+def _humanized_failure_reason(reason: str, events: list[dict[str, Any]]) -> str:
+    text = str(reason or "").strip()
+    readiness = _readiness_reason_from_events(events)
+    if readiness and readiness in text:
+        text = text.replace(f"({readiness})", "").strip()
+    elif not readiness:
+        # Older runs may only carry the readiness reason inside the result text.
+        match = re.search(
+            r"guarded tap target not ready or tap failed \((.+)\)$", text
+        )
+        if match:
+            readiness = match.group(1).strip()
+            text = _GUARDED_TAP_REASON
+    detail = _readable_readiness_reason(readiness) if readiness else ""
+    if detail and detail not in text:
+        text = f"{text}；{detail}" if text else detail
+    return text
+
+
 def _abnormal_notes(
     events: list[dict[str, Any]],
     connectivity: str,
@@ -321,6 +363,7 @@ def _abnormal_notes(
             ),
             "",
         )
+        reason = _humanized_failure_reason(reason, events)
         detail = f"{result_status}：{reason}" if reason else str(result_status)
         notes.append(f"下单阶段未完成（{detail}），未形成有效委托；撤单与核验不适用")
         if funds == "警告":

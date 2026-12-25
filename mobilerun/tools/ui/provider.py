@@ -83,6 +83,65 @@ async def _fetch_with_notice(
     return await task
 
 
+async def recover_portal_observation(driver: Any) -> None:
+    """Restart Portal's accessibility service, TCP server and keyboard.
+
+    A wedged on-device accessibility serializer leaves every Portal state
+    snapshot timing out; rebinding the service and restarting its TCP server
+    clears that state without touching the app under automation.
+    """
+    device = getattr(driver, "device", None)
+    if device is None:
+        return
+
+    from mobilerun_core_local.driver.android.portal import (
+        PORTAL_PACKAGE_NAME,
+        portal_a11y_service,
+        portal_content_uri,
+    )
+
+    a11y = portal_a11y_service(PORTAL_PACKAGE_NAME)
+
+    # 1. Restart accessibility service
+    logger.debug("Restarting Portal accessibility service...")
+    await device.shell("settings put secure accessibility_enabled 0")
+    await asyncio.sleep(0.5)
+    await device.shell(f"settings put secure enabled_accessibility_services {a11y}")
+    await device.shell("settings put secure accessibility_enabled 1")
+
+    # 2. Restart TCP socket server if it was in use
+    portal = getattr(driver, "portal", None)
+    if portal is not None and getattr(portal, "tcp_available", False):
+        logger.debug("Restarting Portal TCP socket server...")
+        toggle_uri = portal_content_uri(PORTAL_PACKAGE_NAME, "toggle_socket_server")
+        try:
+            await device.shell(
+                f"content insert --uri {toggle_uri} --bind enabled:b:false"
+            )
+            await asyncio.sleep(0.3)
+            await device.shell(
+                f"content insert --uri {toggle_uri} --bind enabled:b:true"
+            )
+            # Re-fetch auth token — server restart may rotate it
+            new_token = await portal._fetch_auth_token()
+            if new_token:
+                setattr(portal, "_auth_token", new_token)
+                logger.debug("Auth token refreshed after TCP server restart")
+        except Exception as e:
+            logger.debug(f"TCP server restart failed: {e}")
+
+    # 3. A force-stopped Portal also loses the keyboard; switch back to it
+    if getattr(driver, "_portal_keyboard_available", False):
+        from mobilerun_core_local.driver.android.portal import setup_keyboard
+
+        try:
+            await setup_keyboard(device)
+        except Exception as e:
+            logger.debug(f"Portal keyboard restore failed: {e}")
+
+    await asyncio.sleep(1.5)
+
+
 async def fetch_state_with_retry(
     fetch: Callable[[], Awaitable[Dict[str, Any]]],
     recovery: Optional[Callable[[], Awaitable[None]]] = None,
@@ -338,54 +397,7 @@ class AndroidStateProvider(StateProvider):
 
     async def _recover_portal(self) -> None:
         """Restart Portal's accessibility service, TCP server and keyboard."""
-        device = self.driver.device
-
-        from mobilerun_core_local.driver.android.portal import (
-            PORTAL_PACKAGE_NAME,
-            portal_a11y_service,
-            portal_content_uri,
-        )
-
-        a11y = portal_a11y_service(PORTAL_PACKAGE_NAME)
-
-        # 1. Restart accessibility service
-        logger.debug("Restarting Portal accessibility service...")
-        await device.shell("settings put secure accessibility_enabled 0")
-        await asyncio.sleep(0.5)
-        await device.shell(f"settings put secure enabled_accessibility_services {a11y}")
-        await device.shell("settings put secure accessibility_enabled 1")
-
-        # 2. Restart TCP socket server if it was in use
-        portal = self.driver.portal
-        if portal is not None and portal.tcp_available:
-            logger.debug("Restarting Portal TCP socket server...")
-            toggle_uri = portal_content_uri(PORTAL_PACKAGE_NAME, "toggle_socket_server")
-            try:
-                await device.shell(
-                    f"content insert --uri {toggle_uri} --bind enabled:b:false"
-                )
-                await asyncio.sleep(0.3)
-                await device.shell(
-                    f"content insert --uri {toggle_uri} --bind enabled:b:true"
-                )
-                # Re-fetch auth token — server restart may rotate it
-                new_token = await portal._fetch_auth_token()
-                if new_token:
-                    portal._auth_token = new_token
-                    logger.debug("Auth token refreshed after TCP server restart")
-            except Exception as e:
-                logger.debug(f"TCP server restart failed: {e}")
-
-        # 3. A force-stopped Portal also loses the keyboard; switch back to it
-        if getattr(self.driver, "_portal_keyboard_available", False):
-            from mobilerun_core_local.driver.android.portal import setup_keyboard
-
-            try:
-                await setup_keyboard(device)
-            except Exception as e:
-                logger.debug(f"Portal keyboard restore failed: {e}")
-
-        await asyncio.sleep(1.5)
+        await recover_portal_observation(self.driver)
 
     async def get_state(self) -> UIState:
         combined_data = await fetch_state_with_retry(

@@ -542,3 +542,28 @@ def test_audit_report_collapses_blocked_place_stage_before_any_order(tmp_path):
         "下单阶段未完成（BLOCKED：guarded tap target not ready or tap failed），"
         "未形成有效委托；撤单与核验不适用"
     ]
+
+
+def test_audit_report_shows_portal_timeout_as_blocked_place_cause(tmp_path):
+    run = _write_audit_run(
+        tmp_path / "run",
+        broker="国金证券",
+        status="BLOCKED",
+        events=[
+            {"event": "broker_session", "selected": True},
+            {
+                "event": "tap_readiness_blocked",
+                "selector": {"text": "交易"},
+                "reason": "Portal observation failed (TimeoutError)",
+            },
+        ],
+        failure_reason=(
+            "guarded tap target not ready or tap failed "
+            "(Portal observation failed (TimeoutError))"
+        ),
+    )
+    row = build_audit_row(run)
+    assert row["notes"] == [
+        "下单阶段未完成（BLOCKED：guarded tap target not ready or tap failed；"
+        "Portal 快照超时（TimeoutError）），未形成有效委托；撤单与核验不适用"
+    ]
