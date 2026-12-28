@@ -462,6 +462,17 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // The scheduler heartbeat is written continuously, but no SSE event fires on
+  // heartbeat recovery. Poll quietly so the sidebar/canvas badge recovers even
+  // if a tab stayed open through a transient stale status.
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      void api.getSchedules().then(setSchedulesPayload).catch(() => {});
+    }, 15000);
+    return () => window.clearInterval(id);
+  }, []);
+
   // Single persistent SSE connection for live updates and real-time trial logs
   useEffect(() => {
     const es = new EventSource("./api/events");

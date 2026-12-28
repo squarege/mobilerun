@@ -21,6 +21,7 @@ from mobilerun.workflow.scheduler import (
     ExternalNotifier,
     ScheduleRunner,
     ScheduleStore,
+    _heartbeat_loop,
     compute_due_slots,
     get_timezone,
     is_calendar_match,
@@ -753,3 +754,25 @@ def test_a_slow_push_does_not_hold_up_the_stage_after_recovery(tmp_path, monkeyp
     assert asyncio.run(run_twice()) == ["PREFLIGHT_FAILED", "SUCCESS"]
     assert waited_for_push == [False]
     assert "已恢复" in pushed.read_text()  # late, but it still arrives
+
+
+def test_daemon_heartbeat_keeps_updating_while_a_stage_is_running(tmp_path):
+    async def scenario():
+        store = ScheduleStore(tmp_path / "workflows")
+        store._ensure_dirs()
+        stop = asyncio.Event()
+        task = asyncio.create_task(
+            _heartbeat_loop(store, tmp_path / "schedules.yaml", 123.0, stop, interval_s=0.02)
+        )
+        try:
+            await asyncio.sleep(0.03)
+            first = store._read_json(store.heartbeat_path, {})["updated_at"]
+            await asyncio.sleep(0.06)
+            second = store._read_json(store.heartbeat_path, {})["updated_at"]
+            assert second > first
+            assert store.daemon_status()["running"] is True
+        finally:
+            stop.set()
+            await task
+
+    asyncio.run(scenario())

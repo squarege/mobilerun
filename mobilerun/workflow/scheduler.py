@@ -2563,6 +2563,22 @@ def _configure_daemon_logging() -> None:
         root_logger.propagate = False
 
 
+async def _heartbeat_loop(
+    store: ScheduleStore,
+    config_path: Path,
+    started_at: float,
+    stop_event: asyncio.Event,
+    interval_s: float = 5.0,
+) -> None:
+    """Keep the daemon heartbeat fresh even while a scheduled stage is executing."""
+    while not stop_event.is_set():
+        store.write_heartbeat(config_path, started_at)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_s)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def run_scheduler_daemon(
     workflows_root: str | Path = "workflows",
     *,
@@ -2590,7 +2606,6 @@ async def run_scheduler_daemon(
             pass
 
     started_at = time.time()
-    last_heartbeat = 0.0
     last_mtime: Optional[int] = None
     cached_config = load_schedules_config(config_path)
     logger.info(
@@ -2599,15 +2614,14 @@ async def run_scheduler_daemon(
         config_path,
         len(cached_config.get("schedules") or []),
     )
+    config_file = Path(config_path)
+    heartbeat_task = asyncio.create_task(
+        _heartbeat_loop(runner.store, config_file, started_at, stop_event)
+    )
     try:
         while not stop_event.is_set():
-            now_mono = time.monotonic()
-            if now_mono - last_heartbeat >= 5.0:
-                runner.store.write_heartbeat(Path(config_path), started_at)
-                last_heartbeat = now_mono
-
             # Hot-reload config whenever Studio or user edits schedules.yaml.
-            cfg_file = Path(config_path)
+            cfg_file = config_file
             cur_mtime = cfg_file.stat().st_mtime_ns if cfg_file.is_file() else None
             if cur_mtime != last_mtime:
                 try:
@@ -2645,6 +2659,14 @@ async def run_scheduler_daemon(
             except asyncio.TimeoutError:
                 pass
     finally:
+        stop_event.set()
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Scheduler heartbeat loop failed during shutdown")
         runner.store.clear_heartbeat()
         lock.release()
         logger.info("⏹️ MobileRun headless scheduler stopped (pid=%s)", os.getpid())
