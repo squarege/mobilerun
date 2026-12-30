@@ -47,6 +47,14 @@ _APP_POKE_INTERVAL_S = 8.0
 
 
 def _adb_state_fallback(driver):
+    # `uiautomator dump` registers Android's UiAutomation, which unbinds the
+    # Portal accessibility service and kills its socket server. In Portal-
+    # required runs that turns a slow snapshot into a dead observation channel
+    # (and makes the following retries fail too). Keep the ADB fallback only
+    # for drivers whose Portal is optional.
+    portal_required = getattr(driver, "_portal_required", None)
+    if callable(portal_required) and portal_required():
+        return None
     fallback = getattr(driver, "_get_ui_tree_adb", None)
     if callable(fallback):
         return fallback
@@ -126,11 +134,16 @@ async def wait_for_tap_target(
                 raw = await asyncio.wait_for(portal.get_state(), max(0.05, call_timeout))
             except Exception as exc:
                 reason = f"Portal observation failed ({type(exc).__name__})"
+                recovered_now = False
                 if not _recovered:
                     await _recover_portal(driver)
                     _recovered = True
+                    recovered_now = True
                 remaining = deadline - loop.time()
-                if adb_fallback is not None and remaining > 0:
+                # `_recover_portal` has just restarted the accessibility service
+                # and TCP server; retry Portal on the next poll instead of
+                # immediately switching to a destructive uiautomator dump.
+                if adb_fallback is not None and remaining > 0 and not recovered_now:
                     raw, fallback_error = await _observe_via_adb(adb_fallback, remaining)
                     if raw is None:
                         reason = f"{reason}; ADB fallback failed ({fallback_error})"

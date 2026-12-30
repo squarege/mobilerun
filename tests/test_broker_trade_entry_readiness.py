@@ -229,8 +229,45 @@ def test_portal_snapshot_timeout_falls_back_to_adb_without_blocking(monkeypatch)
     result = asyncio.run(player.replay_macro_result(macro))
 
     assert result.success, result.failure_reason
-    assert driver.portal.get_state.await_count == 1
+    assert driver.portal.get_state.await_count == 2
     assert driver.get_ui_tree.await_count >= 1
+    driver.tap.assert_awaited_once_with(630, 2270)
+
+
+def test_portal_required_retries_portal_without_destructive_uiautomator_fallback(monkeypatch):
+    from mobilerun.macro import tap_readiness
+
+    fallback = AsyncMock(side_effect=AssertionError("uiautomator kills Portal a11y"))
+    monkeypatch.setattr(tap_readiness, "_observe_via_adb", fallback)
+    calls = {"n": 0}
+
+    async def get_state():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TimeoutError("snapshot")
+        return tree()
+
+    driver = SimpleNamespace(
+        portal=SimpleNamespace(get_state=AsyncMock(side_effect=get_state)),
+        tap=AsyncMock(return_value=True),
+        get_ui_tree=AsyncMock(return_value=tree()),
+        _portal_required=lambda: True,
+    )
+    player = MacroPlayer(
+        action_set=resolve_capabilities(["broker_inspection"]),
+        on_mismatch="recover",
+        recovery_runner=AsyncMock(side_effect=AssertionError("must not bypass guarded entry")),
+        delay_between_actions=0,
+    )
+    player.driver = driver
+    macro = {"macro_schema_version": MACRO_SCHEMA_VERSION, "actions": [
+        {"action_type": "tap_selector", "selector": SELECTOR, "target_ready_seconds": 3},
+    ]}
+    result = asyncio.run(player.replay_macro_result(macro))
+
+    assert result.success, result.failure_reason
+    assert calls["n"] == 2
+    fallback.assert_not_awaited()
     driver.tap.assert_awaited_once_with(630, 2270)
 
 
