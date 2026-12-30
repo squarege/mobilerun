@@ -29,6 +29,8 @@ test("a run is matched to a version by its steps, not only its number", () => {
   assert.equal(runFits(run(["start_app", "wait"]), wf), false);
   assert.equal(runFits(run(["start_app", "tap", "wait"]), wf), false);
   assert.equal(runFits(run(["start_app", "tap"], { draft_validation: true }), wf), false);
+  assert.equal(runFits(run(["start_app", "tap"], { draft_validation: true }), { ...wf, status: "active" }), true);
+  assert.equal(runFits(run(["start_app", "wait"], { draft_validation: true }), { ...wf, status: "active" }), false);
   assert.equal(runFits(run(["start_app"], { workflow_version: 2 }), wf), false);
 });
 

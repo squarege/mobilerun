@@ -91,9 +91,13 @@ export function formatDuration(seconds: number): string {
  * Whether a run went through the steps of this very version. The number alone does not say so: a draft changes under
  * its number, and a sync with another machine can bring other steps, or only new publish dates, for the same one.
  */
-export function runFits(run: RunDetail, wf: Pick<WorkflowDetail, "version" | "revision" | "nodes">): boolean {
+export function runFits(run: RunDetail, wf: Pick<WorkflowDetail, "version" | "revision" | "nodes" | "status">): boolean {
   const { workflow_version, workflow_revision, draft_validation } = run.manifest;
   if (workflow_version !== wf.version) return false;
   if (workflow_revision === wf.revision) return true;
-  return draft_validation === false && run.steps.every((s) => wf.nodes[s.index] && (!s.action_type || s.action_type === wf.nodes[s.index].action_type));
+  // A trial of a draft records the draft revision. Publishing that same draft rewrites only its
+  // publication metadata, which changes the revision even though the steps are identical. An active
+  // version is immutable, so its runs can be matched by step shape; a draft can still change under its number.
+  if (draft_validation === true && wf.status !== "active") return false;
+  return run.steps.every((s) => wf.nodes[s.index] && (!s.action_type || s.action_type === wf.nodes[s.index].action_type));
 }
