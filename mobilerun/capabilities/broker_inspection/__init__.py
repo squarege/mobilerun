@@ -30,6 +30,28 @@ ACTIONS = {
         recovery_fields=None,
         describe=_label,
     ),
+    "verify_order_funds": ActionSpec(
+        actions.verify_order_funds,
+        required_fields=("quantity", "expect_text"),
+        # The step reads whichever dialog appears; its pre_state is the form recovery must return to.
+        establishes_context=True,
+        readiness_error=actions.lowered_order_error,
+        verify_completion=lambda *_: (False, "必须由 Macro 重新下单"),
+        recovery_tools=("close_funds_popup", "set_order_quantity"),
+        describe=_label,
+    ),
+    "close_funds_popup": ActionSpec(
+        actions.close_funds_popup,
+        recovery_fields=(),
+        readiness_error=actions.close_funds_popup_error,
+    ),
+    "set_order_quantity": ActionSpec(
+        actions.set_order_quantity,
+        required_fields=("quantity",),
+        recovery_fields=("quantity",),
+        readiness_error=actions.set_order_quantity_error,
+        describe=lambda action: str(action.get("quantity") or ""),
+    ),
     "cancel_active_order": ActionSpec(
         actions.cancel_active_order,
         required_fields=("history_header_text",),

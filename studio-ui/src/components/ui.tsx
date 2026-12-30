@@ -119,7 +119,7 @@ export function Menu({
             e.preventDefault();
             e.stopPropagation();
             onClose();
-          } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !(e.target instanceof HTMLSelectElement)) {
             e.preventDefault();
             const list = items();
             const at = list.indexOf(document.activeElement as HTMLElement);

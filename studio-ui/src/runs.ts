@@ -1,4 +1,4 @@
-import type { RunDetail, RunStepEvidence, TrialInfo, WorkflowDetail } from "./types";
+import type { RecoverySession, RunDetail, RunStepEvidence, RunSummary, TrialInfo, WorkflowDetail } from "./types";
 
 const SUCCESS_STATUSES = new Set(["MACRO_SUCCESS", "RECOVERED_AND_RESUMED", "FALLBACK_COMPLETED"]);
 
@@ -33,6 +33,24 @@ export function classifyTrialState(trial: TrialInfo | null): "idle" | "running" 
 export const isOpenStep = (ev: RunStepEvidence) => ev.status === "PENDING" || ev.status === "STARTED";
 export const isProblemStep = (ev: RunStepEvidence) => !isOpenStep(ev) && ev.status !== "VERIFIED" && ev.status !== "SKIPPED";
 
+const RECOVERY_FAILURES: Record<string, string> = {
+  NEEDS_HUMAN: "需要人工处理",
+  UNRECOVERABLE: "未能恢复",
+  UNKNOWN_OUTCOME: "结果未知",
+};
+
+/** Recovered means code confirmed it; the model saying so is not enough. */
+export function recoveryStatus({ status, events }: RecoverySession, live: boolean): { tone: "ok" | "danger" | "live" | "warn"; text: string } {
+  if (status === "RUNNING") return live ? { tone: "live", text: "进行中" } : { tone: "warn", text: "已中断" };
+  if (status in RECOVERY_FAILURES) return { tone: "danger", text: RECOVERY_FAILURES[status] };
+  const check = events.findLast((e) => e.type === "verified");
+  if (!check) return live ? { tone: "live", text: "核验中" } : { tone: "warn", text: "未核验" };
+  return check.success ? { tone: "ok", text: "已恢复" } : { tone: "danger", text: "核验未通过" };
+}
+
+/** Some known popups are closed by a fixed rule, without the model. */
+export const recoveredText = (ev: RunStepEvidence) => (ev.recoveries.some((r) => r.llm_calls) ? "AI 恢复后通过" : "恢复后通过");
+
 const pad = (n: number) => String(n).padStart(2, "0");
 
 export function formatClock(ts: number): string {
@@ -40,15 +58,27 @@ export function formatClock(ts: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-export function formatWhen(ts: number): string {
+/** The day as the lists name it: 今天, 昨天, 12-05, and with its year when that is not this one. */
+export function formatDay(ts: number): string {
   const d = new Date(ts * 1000);
-  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   const midnight = new Date().setHours(0, 0, 0, 0);
   const days = Math.round((midnight - new Date(d).setHours(0, 0, 0, 0)) / 86_400_000);
-  if (days === 0) return `今天 ${time}`;
-  if (days === 1) return `昨天 ${time}`;
+  if (days === 0) return "今天";
+  if (days === 1) return "昨天";
   const year = d.getFullYear() === new Date().getFullYear() ? "" : `${d.getFullYear()}-`;
-  return `${year}${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${time}`;
+  return `${year}${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+export function formatWhen(ts: number): string {
+  const d = new Date(ts * 1000);
+  return `${formatDay(ts)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** The days that have runs, in the order of the list, with how many each has. */
+export function runDays(runs: RunSummary[]): Array<[day: string, count: number]> {
+  const days = new Map<string, number>();
+  for (const { started_at } of runs) days.set(formatDay(started_at), (days.get(formatDay(started_at)) ?? 0) + 1);
+  return [...days];
 }
 
 export function formatDuration(seconds: number): string {

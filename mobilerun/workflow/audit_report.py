@@ -155,6 +155,9 @@ def _funds(events: list[dict[str, Any]]) -> tuple[str, list[str]]:
 
 def _failure_cause(events: list[dict[str, Any]]) -> str | None:
     """Extract a human-readable root cause from observed screen text."""
+    # Once a refused order was lowered and placed, the earlier refusal explains nothing any more.
+    placed = [i for i, e in enumerate(events) if e.get("event") == "order_quantity_verification"]
+    events = events[placed[-1] + 1 :] if placed else events
     texts: list[str] = []
     for event in events:
         if event.get("event") == "divergence":
@@ -388,6 +391,13 @@ def _abnormal_notes(
     if cancel != "通过":
         notes.append(
             f"撤单状态：{cancel}{_status_evidence(events, 'order_status_verification', 'cancelled')}"
+        )
+    lowered = [event for event in events if event.get("event") == "order_quantity_verification" and event["affordable"]]
+    if lowered:
+        event = lowered[-1]
+        notes.append(
+            f"委托数量：资金不足，AI 恢复将 {event['requested']} 股调整为 {event['quantity']} 股"
+            f"（可买 {event['affordable']} 股）"
         )
     price_checks = [event for event in events if event.get("event") == "node_text_verification"]
     for event in price_checks:

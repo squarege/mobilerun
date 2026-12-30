@@ -197,6 +197,26 @@ export interface RunSummary {
   failure_code?: string | null;
 }
 
+type RecoveryAction = Record<string, unknown>;
+export type RecoveryEvent =
+  | { type: "decision"; reason: string | null; seconds: number | null }
+  | { type: "action"; action: RecoveryAction; success: boolean | null; before: string | null; after: string | null }
+  | { type: "rejected"; action: RecoveryAction; reason: string | null }
+  | { type: "verified"; success: boolean; reason: string | null; completed_step: boolean };
+
+export interface RecoverySession {
+  index: number;
+  trigger: string | null;
+  status: string;
+  reason: string | null;
+  started_at: number;
+  finished_at: number | null;
+  llm_calls: number;
+  observed: { nodes: number; steps: number; lessons: number };
+  lesson_saved: boolean;
+  events: RecoveryEvent[];
+}
+
 export interface RunStepEvidence {
   index: number;
   status: string;
@@ -208,7 +228,7 @@ export interface RunStepEvidence {
   expected_values: string[] | null;
   screenshots: Record<string, string>;
   recovered: boolean;
-
+  recoveries: RecoverySession[];
 }
 
 export interface RunDetail {

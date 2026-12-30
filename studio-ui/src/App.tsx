@@ -271,7 +271,8 @@ export default function App() {
       const [diffRes, detail, ref] = await Promise.all([
         api.getDiff(wfId, wfRes.version, base).catch(() => null),
         keep ? shown : latest ? api.getRunDetail(wfId, latest.run_id).catch(() => null) : null,
-        loadReference(wfRes, runsRes.runs).catch(() => null),
+        // Older versions are asked one by one, so only recent runs are considered.
+        loadReference(wfRes, runsRes.runs.slice(0, 20)).catch(() => null),
       ]);
       if (requestSequence.current !== request) return;
       setDiff(diffRes);

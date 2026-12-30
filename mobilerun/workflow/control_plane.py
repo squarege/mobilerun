@@ -25,13 +25,20 @@ from mobilerun.capabilities import (
 from mobilerun.macro.action_spec import action_name, is_high_risk_action
 from mobilerun.macro.assertions import AssertionVerdict, evaluate_scoped_assertion
 from mobilerun.macro.branches import BRANCH_ACTION, compile_branches, evaluate_branch
+from mobilerun.macro.recovery_agent import ScopedRecoveryAgent
 from mobilerun.macro.recovery_context import redact, step_intent
 from mobilerun.macro.state import MACRO_SCHEMA_VERSION
 from mobilerun.workflow.registry import RevisionConflict, WorkflowRegistry
 from mobilerun.workflow.run_paths import find_run_dir, list_run_dirs
 
 _ASSERT_ACTIONS = frozenset(
-    {"assert_scoped_field", "verify_order_status", "verify_money_sum", "verify_nodes_text_equal"}
+    {
+        "assert_scoped_field",
+        "verify_order_status",
+        "verify_order_funds",
+        "verify_money_sum",
+        "verify_nodes_text_equal",
+    }
 )
 _SUBFLOW_ACTIONS = frozenset({"ensure_broker_session", "start_app", "stop_app"})
 _TEMPLATE_VAR_RE = re.compile(r"\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}")
@@ -270,6 +277,8 @@ def describe_step_card(index: int, action: Dict[str, Any], action_specs: Dict[st
         summary = f"核验委托({phase}) ∈ [{', '.join(vals[:3])}]"
     elif kind == "verify_money_sum":
         summary = f"十进制核对资金加总（容差 {action.get('tolerance', 0.01)}）"
+    elif kind == "verify_order_funds":
+        summary = f"等待「{action.get('expect_text', '')}」，资金不足时由 AI 调低委托数量后重新下单"
     elif kind == "verify_nodes_text_equal":
         summary = f"精确核对控件文本一致 ({_selector_short(action.get('source_selector'))})"
     elif kind == "tap_selector":
@@ -322,6 +331,81 @@ def describe_step_card(index: int, action: Dict[str, Any], action_specs: Dict[st
         "max_refreshes": max_refreshes,
         "action": redact(action),
     }
+
+
+def describe_recoveries(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Project the journal into one timeline per AI recovery, in the order things happened."""
+    sessions: List[Dict[str, Any]] = []
+    trigger = None
+    for ev in events:
+        et = ev.get("event")
+        if et == "divergence":
+            trigger = ev.get("reason")
+            continue
+        if et == "recovery_start":
+            context = ev.get("context") or {}
+            sessions.append(
+                {
+                    "index": int(ev["step_index"]),
+                    "trigger": trigger,
+                    "status": "RUNNING",
+                    "reason": None,
+                    "started_at": ev.get("timestamp"),
+                    "finished_at": None,
+                    "llm_calls": 0,
+                    "observed": {
+                        "nodes": len((context.get("current_state") or {}).get("nodes") or []),
+                        "steps": len(context.get("workflow_steps") or []),
+                        "lessons": len(context.get("recovery_lessons") or []),
+                    },
+                    "lesson_saved": False,
+                    "events": [],
+                }
+            )
+            continue
+        if not sessions:
+            continue
+        session = sessions[-1]
+        timeline = session["events"]
+        if et == "recovery_prompt":
+            session["llm_calls"] += 1
+            timeline.append({"type": "decision", "reason": None, "seconds": None})
+        elif et == "recovery_llm" and timeline:
+            try:
+                reason = ScopedRecoveryAgent._parse_payload(ev.get("content") or "").get("reason")
+            except ValueError:
+                reason = None
+            timeline[-1].update(reason=str(reason or "模型没有给出说明"), seconds=ev.get("elapsed_seconds"))
+        elif et == "recovery_action_started":
+            timeline.append(
+                {
+                    "type": "action",
+                    "action": ev.get("action") or {},
+                    "success": None,
+                    "before": ev.get("before_screenshot_path"),
+                    "after": None,
+                }
+            )
+        elif et == "recovery_action" and timeline:
+            timeline[-1].update(success=bool(ev.get("success")), after=ev.get("screenshot_path"))
+        elif et == "recovery_action_rejected":
+            timeline.append({"type": "rejected", "action": ev.get("action") or {}, "reason": ev.get("reason")})
+        elif et == "recovery_verified":
+            timeline.append(
+                {
+                    "type": "verified",
+                    "success": bool(ev.get("verified")),
+                    "reason": ev.get("reason"),
+                    "completed_step": bool(ev.get("completed_step")),
+                }
+            )
+        elif et == "recovery":
+            session.update(
+                status=ev.get("status"), reason=ev.get("reason"), finished_at=ev.get("timestamp")
+            )
+        elif et == "recovery_lesson_saved":
+            session["lesson_saved"] = True
+    return sessions
 
 
 def describe_branches(actions: List[Dict[str, Any]]) -> list[dict[str, int]]:
@@ -1401,11 +1485,11 @@ class WorkflowControlPlane:
             )
             return self.get_workflow(workflow_id, target_version)
 
-    def list_runs(self, workflow_id: str, *, limit: int = 20) -> List[Dict[str, Any]]:
+    def list_runs(self, workflow_id: str, *, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         runs_dir = self.registry._workflow_dir(workflow_id) / "runs"
         dirs = list_run_dirs(runs_dir, evidence="manifest.json")
         out: List[Dict[str, Any]] = []
-        for run_dir in reversed(dirs[-limit:]):
+        for run_dir in dirs[::-1][:limit]:
             try:
                 manifest = self.registry._read_json(run_dir / "manifest.json")
             except (OSError, json.JSONDecodeError):
@@ -1450,7 +1534,9 @@ class WorkflowControlPlane:
         for ev in events:
             et = ev.get("event")
             idx = ev.get("index") if ev.get("index") is not None else ev.get("step_index")
-            if idx is None and et in {"scoped_assertion", "order_status_verification"}:
+            if idx is None and et in {
+                "scoped_assertion", "order_status_verification", "order_quantity_verification"
+            }:
                 idx = max(steps.keys(), default=0)
             if idx is None:
                 continue
@@ -1467,6 +1553,7 @@ class WorkflowControlPlane:
                     "expected_values": None,
                     "screenshots": {},
                     "recovered": False,
+                    "recoveries": [],
                 },
             )
             if et == "step":
@@ -1491,6 +1578,12 @@ class WorkflowControlPlane:
                 rec["reason"] = ev.get("reason") or rec["reason"]
             elif et == "recovery_verified" and ev.get("verified"):
                 rec["recovered"] = True
+            elif et == "recovery_action" and ev.get("screenshot_path"):
+                rec["screenshots"]["recovery"] = ev["screenshot_path"]
+            elif et == "order_quantity_verification":
+                rec["observed_value"] = f"{ev['quantity']} 股" + (
+                    f"（配置 {ev['requested']} 股，可买 {ev['affordable']} 股）" if ev["affordable"] else ""
+                )
             elif et == "scoped_assertion":
                 rec["failure_code"] = ev.get("failure_code")
                 rec["reason"] = ev.get("reason")
@@ -1507,6 +1600,9 @@ class WorkflowControlPlane:
                 rec["failure_code"] = "PASS" if ev.get("verified") else (
                     "VALUE_MISMATCH" if ev.get("target_found") else "NOT_FOUND"
                 )
+
+        for session in describe_recoveries(events):
+            steps[session["index"]]["recoveries"].append(session)
 
         return {
             "run_id": run_id,

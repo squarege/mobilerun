@@ -164,6 +164,7 @@ class MacroPlayer:
         self.driver: AndroidDriver | None = driver
         self.capture_step_screenshots = bool(capture_step_screenshots)
         self.manual_review_reason: str | None = None
+        self.action_error: str | None = None
         self.credential_manager = None
         self._credential_load_error: Optional[str] = None
 
@@ -770,6 +771,7 @@ class MacroPlayer:
             )
             guarded_tap = self._tap_readiness_for(action) is not None
             self.manual_review_reason = None
+            self.action_error = None
             while True:
                 # Entry actions are responsible for establishing their own app
                 # context; requiring the recorder's launcher snapshot here makes
@@ -1050,7 +1052,7 @@ class MacroPlayer:
                     "step_index": step_index,
                     "action_type": action_type,
                     "phase": "action",
-                    "reason": f"action failed: {action_type}",
+                    "reason": self.action_error or f"action failed: {action_type}",
                     "score": None,
                     "expected_pre_state": action.get("pre_state") or {},
                     "observed_state": failure_state or {},
@@ -1094,7 +1096,7 @@ class MacroPlayer:
             if not success:
                 status = "UNKNOWN_OUTCOME" if self._is_high_risk(action) or side_effect_executed else "FAILED"
                 final_verdict = getattr(self, "_last_assertion_verdict", None)
-                failure_reason = f"{status.lower()}: action failed: {action_type}"
+                failure_reason = self.action_error or f"{status.lower()}: action failed: {action_type}"
                 if final_verdict is not None:
                     failure_reason = f"{final_verdict.failure_code}: {final_verdict.reason}"
                     result.details["failure_code"] = final_verdict.failure_code

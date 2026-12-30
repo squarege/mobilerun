@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { routeFlow, type Box, type FlowGeometry, type Wire } from "../flowWires";
-import { isOpenStep, runStatusLabel } from "../runs";
+import { isOpenStep, recoveredText, runStatusLabel } from "../runs";
 import { RISK_NOTE, retryRule, skipRule, viewStep } from "../stepView";
 import type { RunStepEvidence, SemanticDiff, StepCard, WorkflowBranch } from "../types";
 import type { StepEdits } from "./StepPanel";
@@ -38,10 +38,11 @@ type Status = { tone: "ok" | "warn" | "danger" | "info" | "muted" | "live"; text
 
 function runStatus(ev: RunStepEvidence | undefined, live: boolean): Status | null {
   if (!ev) return null;
-  if (isOpenStep(ev)) return live ? { tone: "live", text: "进行中" } : { tone: "warn", text: "未完成" };
+  const recovering = ev.recoveries.at(-1)?.status === "RUNNING";
+  if (isOpenStep(ev)) return live ? { tone: "live", text: recovering ? "AI 恢复中" : "进行中" } : { tone: "warn", text: "未完成" };
   if (ev.status === "SKIPPED") return { tone: "muted", text: "未经过" };
   if (ev.status === "VERIFIED") {
-    if (ev.recovered) return { tone: "info", text: "恢复后通过" };
+    if (ev.recovered) return { tone: "info", text: recoveredText(ev) };
     if (ev.branch_taken) return { tone: "info", text: ev.branch_taken === "then" ? "走「满足」" : "走「否则」" };
     return { tone: "ok", text: "通过", quiet: true };
   }

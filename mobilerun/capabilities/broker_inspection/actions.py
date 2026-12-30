@@ -813,6 +813,190 @@ async def verify_money_sum(player, driver, action, current_state):
     return True
 
 
+_LOT = 100
+_CONFIRM_BUY = "确认买入"
+_FUNDS_REFUSAL = re.compile(r"(?:资金|金额|余额|现金)(?:余额)?\s*不(?:足|够)")
+
+
+def funds_refusal(state: Dict[str, Any]) -> str:
+    """The app's own words when it refuses an order for lack of cash, else an empty string."""
+    texts = (" ".join(str(node.get("text") or "").split()) for node in state.get("nodes", []))
+    return max(filter(_FUNDS_REFUSAL.search, texts), key=len, default="")
+
+
+def _order_form(state: Dict[str, Any]) -> tuple[Optional[Dict[str, Any]], int, int, Optional[str]]:
+    """Return (quantity field, typed shares, affordable shares, why the form cannot be used)."""
+    nodes = state.get("nodes", [])
+
+    def text(name):
+        return next((str(n.get("text") or "").strip() for n in nodes if n.get("resource_id") == _PREFIX + name), "")
+
+    labels = [node for node in nodes if node.get("resource_id") == _PREFIX + "couldbuy"]
+    top = _bounds_top(labels[0].get("bounds")) if len(labels) == 1 else None
+    # Price and quantity have no resource id: they are the two inputs right above the 可买 label.
+    fields = sorted(
+        (
+            node
+            for node in nodes
+            if top is not None
+            and "edittext" in str(node.get("class") or "").lower()
+            and (node.get("bounds") or {}).get("center_y", top) < top
+        ),
+        key=lambda node: node["bounds"]["center_y"],
+    )
+    if len(fields) < 2:
+        return None, 0, 0, "当前不是买入页"
+    price, typed = (str(node.get("text") or "").strip() for node in fields[-2:])
+    affordable = re.fullmatch(r"可买(\d+)股", text("couldbuy"))
+    problem = None
+    if not affordable:
+        problem = "买入页尚未显示可买数量"
+    elif price != text("dietingprice"):
+        # An inspection order must never fill, so it is only ever placed at the limit-down price.
+        problem = f"委托价 {price} 不是跌停价 {text('dietingprice')}"
+    return fields[-1], int(typed) if typed.isdecimal() else 0, int(affordable[1]) if affordable else 0, problem
+
+
+def lowered_order_error(action, state) -> Optional[str]:
+    """Why a refused order may not be placed again from this screen."""
+    _, typed, affordable, problem = _order_form(state)
+    if problem:
+        return problem
+    if not _LOT <= typed < int(action["quantity"]):
+        return f"委托数量尚未调低，当前 {typed} 股"
+    if typed > affordable:
+        return f"委托 {typed} 股仍超过可买的 {affordable} 股"
+    return None
+
+
+async def _tap_only(driver, state, name, text):
+    [node] = [
+        node for node in _nodes_with_text(state, text) if node.get("resource_id") == _PREFIX + name
+    ]
+    if await driver.tap(int(node["bounds"]["center_x"]), int(node["bounds"]["center_y"])) is False:
+        raise RuntimeError(f"tap failed: {text}")
+
+
+async def _order_answer(player, expected, timeout) -> tuple[Optional[Dict[str, Any]], str]:
+    """Wait for the dialog with the expected button, or for the app's refusal."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            state = await player.get_current_state_snapshot()
+        except Exception as exc:
+            logger.warning("State snapshot failed while waiting for the order dialog: %s", exc)
+            state = {}
+        if refusal := funds_refusal(state):
+            return None, refusal
+        if any(n.get("resource_id") == _PREFIX + "ok_btn" for n in _nodes_with_text(state, expected)):
+            return state, ""
+        if time.monotonic() >= deadline:
+            return None, ""
+        await asyncio.sleep(0.3)
+
+
+async def verify_order_funds(player, driver, action, current_state):
+    """Stop when the app refuses the order for lack of cash; place it again once it was lowered.
+
+    Anything else on screen is left to the next step. A second order is only possible after an
+    explicit refusal seen by this very step, and each refusal allows one.
+    """
+    expected = str(action["expect_text"]).strip()
+    requested = str(action["quantity"]).strip()
+    timeout = float(action.get("status_wait_seconds", 10))
+    refused, player.refused_order = getattr(player, "refused_order", None), None
+    if not requested.isdecimal():
+        player.manual_review_reason = f"配置的委托数量无效：{requested}"
+        return False
+
+    def record(quantity, affordable=None):
+        player.journal.append(
+            "order_quantity_verification",
+            requested=int(requested), quantity=quantity, affordable=affordable,
+        )
+
+    def number(dialog):
+        text = next((n.get("text") for n in dialog["nodes"] if n.get("resource_id") == _PREFIX + "number_value"), "")
+        return int(text) if str(text).isdecimal() else 0
+
+    if refused is not action:
+        dialog, refusal = await _order_answer(player, expected, timeout)
+        if dialog and number(dialog):
+            record(number(dialog))
+    else:
+        player.manual_review_reason = "调低委托数量后重新下单未完成，请人工核对委托"
+        state = await player.get_current_state_snapshot()
+        if reason := lowered_order_error(action, state):
+            logger.error("❌ %s", reason)
+            return False
+        _, lowered, affordable, _ = _order_form(state)
+        logger.info("🔁 应用已拒绝原委托，按 %s 股重新下单", lowered)
+        await _tap_only(driver, state, "keyboard_key_imeaction", "买入")
+        dialog, refusal = await _order_answer(player, _CONFIRM_BUY, timeout)
+        if dialog:
+            if number(dialog) != lowered:
+                logger.error("❌ 确认弹窗的数量 %s 与调低后的 %s 不一致", number(dialog), lowered)
+                return False
+            record(lowered, affordable)
+            if expected != _CONFIRM_BUY:
+                await _tap_only(driver, dialog, "ok_btn", _CONFIRM_BUY)
+                _, refusal = await _order_answer(player, expected, timeout)
+        elif not refusal:
+            return False
+        player.manual_review_reason = None
+    if refusal:
+        player.refused_order = action
+        player.action_error = f"资金不足：{refusal}"
+        logger.error("❌ %s", player.action_error)
+    return not refusal
+
+
+def close_funds_popup_error(action, state) -> Optional[str]:
+    return None if funds_refusal(state) else "当前没有资金不足弹窗"
+
+
+async def close_funds_popup(player, driver, action, current_state):
+    """Dismiss the refusal. Buttons that move money or continue the order are never tapped."""
+    state = current_state or await player.get_current_state_snapshot()
+    dismiss = [n for text in ("取消", "关闭", "我知道了", "知道了", "确定") for n in _nodes_with_text(state, text)]
+    if dismiss:
+        bounds = dismiss[0]["bounds"]
+        await driver.tap(int(bounds["center_x"]), int(bounds["center_y"]))
+        await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
+        if not funds_refusal(await player.get_current_state_snapshot()):
+            return True
+    await driver.press_button("back")
+    await asyncio.sleep(float(action.get("settle_seconds", 1.0)))
+    return not funds_refusal(await player.get_current_state_snapshot())
+
+
+def set_order_quantity_error(action, state) -> Optional[str]:
+    _, typed, affordable, problem = _order_form(state)
+    if problem:
+        return problem
+    quantity = str(action.get("quantity") or "").strip()
+    if not quantity.isdecimal() or int(quantity) < _LOT or int(quantity) % _LOT:
+        return f"委托数量必须是 {_LOT} 的整数倍，且不少于 {_LOT} 股"
+    if typed and int(quantity) >= typed:
+        return f"只能调低委托数量，当前为 {typed} 股"
+    if int(quantity) > affordable:
+        return f"委托 {quantity} 股仍超过可买的 {affordable} 股"
+    return None
+
+
+async def set_order_quantity(player, driver, action, current_state):
+    """Lower the quantity on the buy form. Placing the order stays with the macro."""
+    state = current_state or await player.get_current_state_snapshot()
+    if reason := set_order_quantity_error(action, state):
+        logger.error("❌ %s", reason)
+        return False
+    bounds = _order_form(state)[0]["bounds"]
+    target = {"target_x": bounds["center_x"], "target_y": bounds["center_y"], "clear": True}
+    return await player._replay_text_input(
+        driver, str(action["quantity"]).strip(), {**action, **target}, state
+    )
+
+
 def observe_order_status(action: dict, state_now: dict) -> tuple[list, list, list, list, list]:
     """Match the existing broker status rule against a single captured UI state."""
     raw_statuses = action.get("status_texts", [])

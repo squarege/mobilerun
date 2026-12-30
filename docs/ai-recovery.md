@@ -65,6 +65,37 @@ Macro 始终负责主流程。开启 `recover` 后，任一安全步骤都可在
 
 失败的高风险动作或超时返回 `UNKNOWN_OUTCOME`。journal 会保留动作发起记录及已消耗计数，后续应先查证实际执行结果。凭证通过 `secret_id` 由代码解析，模型无需知道密码值。可识别的密码节点在 prompt 和状态快照中脱敏，截图中遮盖相应区域；敏感区域缺少边界或遮盖失败时不保存或发送该截图。
 
+## 下单时资金不足
+
+Macro 照常点击「买入」。资金不够时应用会拒绝委托并弹窗，弹窗可能在点「买入」后出现，也可能在点「确认买入」后由券商返回，所以 `broker_inspection` 能力包的 `verify_order_funds` 在两次点击之后各放一步，`expect_text` 分别为「确认买入」和「确定」：
+
+```json
+{
+  "action_type": "verify_order_funds",
+  "label": "点买入后检查",
+  "quantity": "{{quantity}}",
+  "expect_text": "确认买入",
+  "pre_state": {
+    "phone_state": {"package": "com.hexin.plat.android"},
+    "nodes": [{"resource_id": "com.hexin.plat.android:id/keyboard_key_imeaction", "text": "买入"}]
+  }
+}
+```
+
+这一步只看应用有没有因资金不足拒绝委托，其他情况都交给后面的步骤。出现「可用资金不足」一类的弹窗时，以弹窗原文触发恢复；`pre_state` 是恢复后要回到的买入页，必须带页面节点。
+
+恢复只向模型开放 `inspect`、`close_funds_popup` 和 `set_order_quantity`，由模型选择数量并说明理由，代码保证：
+
+- 关闭弹窗只点「取消」「确定」一类按钮或返回键，不点「转入资金」。
+- 数量是 100 的整数倍，不少于 100 股，不超过可买股数，且只能比页面上的数量低。
+- 模型不能点击「买入」，也不能用 `done` 跳过。Macro 核对买入页（数量已调低、委托价仍是跌停价）后重新下单，并核对确认弹窗上的数量。
+- 只有这一步亲眼看到拒绝弹窗，才允许重新下单，一次拒绝只换一次。委托已发出但没有看到结果时，不会再下第二单。
+- 买不起 100 股、读不到可买数量或再次被拒绝时停止，不再下单。
+
+调整结果写入 `order_quantity_verification` 事件，巡检报告的备注会列出原数量和实际数量。
+
+演示时不需要注入故障：选一只跌停价介于「可用资金 ÷ 300」和「可用资金 ÷ 100」之间的标的，以 `quantity=300` 试跑即可；也可以保留原标的，把 `quantity` 调到高于页面显示的可买股数。
+
 ## 经验何时可信
 
 恢复后重新接入成功，并且该步骤完成验证后，才追加一条本地经验到：
@@ -86,6 +117,8 @@ uv run mobilerun workflow report <workflow-id> --run-id <run-id>
 报告默认位于对应 run 的 `report.html`，可以勾选“Show recovery events only”。恢复事件展示工作流步骤号、模型的简短决策说明、执行动作、成功/失败和动作前后截图。展开详情可核对实际 prompt、响应、模型是否收到图片、状态文件及续跑验证记录。
 
 `recovery_action_started` 在设备动作前写入并同步到磁盘；随后 `recovery_action` 记录结果。每次恢复使用独立 recovery ID，防止同一步多次恢复覆盖截图。崩溃或中断后只有 started 记录时，意味着动作可能已发出，不能推断未执行。
+
+Studio 的「运行」页在发生恢复的步骤上按时间列出发现异常、读取现场、AI 判断、AI 操作（含前后截图）、护栏拦截和代码核验，试跑时实时更新。数据来自同一份 journal。
 
 ## 与全 AI 模式的关系
 

@@ -19,6 +19,8 @@ class ActionContext(Protocol):
     state_threshold: float
     journal: RunJournal
     manual_review_reason: str | None
+    # Why the action failed, for the divergence and the failure reason.
+    action_error: str | None
 
     async def get_current_state_snapshot(self) -> State: ...
 
@@ -40,6 +42,8 @@ class ActionSpec:
     verify_completion: CompletionCheck | None = None
     record_completion: Callable[[ActionContext, Action], None] | None = None
     describe: Callable[[Action], str] | None = None
+    # The only tools offered when this step fails. They are offered for no other step.
+    recovery_tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -67,13 +71,19 @@ class ActionSet:
     tap_readiness: tuple[TapReadiness, ...] = ()
 
 
-def recovery_actions(specs: dict[str, ActionSpec]) -> dict[str, tuple[str, ...]]:
+def recovery_actions(
+    specs: dict[str, ActionSpec], failed_kind: str = ""
+) -> dict[str, tuple[str, ...]]:
+    own = specs[failed_kind].recovery_tools if failed_kind in specs else ()
+    reserved = {tool for spec in specs.values() for tool in spec.recovery_tools}
     return {
         "inspect": (),
         **{
             name: spec.recovery_fields
             for name, spec in specs.items()
-            if spec.recovery_fields is not None and not spec.high_risk
+            if spec.recovery_fields is not None
+            and not spec.high_risk
+            and (name in own if own else name not in reserved)
         },
     }
 

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { classifyTrialState, formatClock, formatDuration, formatWhen, isOpenStep, isProblemStep, runStatusLabel, runTone } from "../runs";
+import { api } from "../api";
+import { classifyTrialState, formatClock, formatDay, formatDuration, formatWhen, isOpenStep, isProblemStep, recoveredText, recoveryStatus, runDays, runStatusLabel, runTone } from "../runs";
 import type { RunDetail, RunStepEvidence, RunSummary, StepCard, TrialInfo, TrialLogEntry } from "../types";
+import { RecoveryTimeline } from "./RecoveryTimeline";
 import { StepFacts, StepHead } from "./StepPanel";
 import { Disclosure, Icon, Menu, Segmented, StatusDot } from "./ui";
 
@@ -53,26 +55,20 @@ export function RunPanel(props: RunPanelProps) {
       <div className="run-head">
         {summary ? (
           <div className="menu-anchor">
-            <button type="button" className="run-pick" aria-haspopup="menu" aria-expanded={picking} onClick={() => setPicking(true)}>
+            <button type="button" className="run-pick" aria-haspopup="dialog" aria-expanded={picking} onClick={() => setPicking(true)}>
               <RunLine run={summary} live={live} />
               <Icon name="chevronDown" size={14} />
             </button>
             {picking && (
-              <Menu className="run-menu" label="选择运行记录" onClose={() => setPicking(false)}>
-                {runs.map((r) => (
-                  <button
-                    key={r.run_id}
-                    type="button"
-                    role="menuitem"
-                    className={`run-row${r.run_id === summary.run_id ? " on" : ""}`}
-                    onClick={() => {
-                      setPicking(false);
-                      onSelectRun(r.run_id);
-                    }}
-                  >
-                    <RunLine run={r} />
-                  </button>
-                ))}
+              <Menu className="run-menu" role="dialog" label="选择运行记录" onClose={() => setPicking(false)}>
+                <RunList
+                  runs={runs}
+                  current={summary.run_id}
+                  onSelect={(runId) => {
+                    setPicking(false);
+                    onSelectRun(runId);
+                  }}
+                />
               </Menu>
             )}
           </div>
@@ -98,11 +94,7 @@ export function RunPanel(props: RunPanelProps) {
         <div className="panel-scroll">
           {!run && runs.length > 0 && (
             <div className="run-list">
-              {runs.map((r) => (
-                <button key={r.run_id} type="button" className="run-row" onClick={() => onSelectRun(r.run_id)}>
-                  <RunLine run={r} />
-                </button>
-              ))}
+              <RunList runs={runs} onSelect={onSelectRun} />
             </div>
           )}
           {!run && !runs.length && <p className="muted-text">选好设备，点右上角「试跑」。每一步的画面和结果都会留在这里。</p>}
@@ -118,10 +110,28 @@ export function RunPanel(props: RunPanelProps) {
             </button>
           )}
 
+          {run?.steps.filter((s) => s.recoveries.length && s.index !== step?.index).map((s) => {
+            const last = s.recoveries[s.recoveries.length - 1];
+            const status = recoveryStatus(last, live);
+            return (
+              <button key={s.index} type="button" className={`callout ${status.tone === "danger" ? "danger" : "info"} as-button`} onClick={() => onSelectStep(s.index)}>
+                <Icon name="sparkles" />
+                <span className="callout-main">
+                  <strong>第 {s.index + 1} 步 AI 恢复：{status.text}</strong>
+                  <span>{last.trigger}</span>
+                </span>
+                <Icon name="chevronRight" size={14} />
+              </button>
+            );
+          })}
+
           {run && step && (
             <>
               <StepHead step={step} />
               {evidence ? <StepResult evidence={evidence} live={live} /> : <p className="muted-text">{live ? "还没执行到这一步" : "这次运行没有到达这一步"}</p>}
+              {evidence?.recoveries.map((r) => (
+                <RecoveryTimeline key={r.started_at} recovery={r} live={live} url={(path) => api.artifactUrl(run.workflow_id, run.run_id, path)} />
+              ))}
               <Disclosure label="步骤参数">
                 <StepFacts step={step} />
               </Disclosure>
@@ -138,6 +148,38 @@ export function RunPanel(props: RunPanelProps) {
           )}
         </div>
       )}
+    </>
+  );
+}
+
+/** Every run of the workflow, narrowed to one day on request. */
+function RunList({ runs, current, onSelect }: { runs: RunSummary[]; current?: string; onSelect: (runId: string) => void }) {
+  const [day, setDay] = useState("");
+  const days = runDays(runs);
+  return (
+    <>
+      {days.length > 1 && (
+        <select className="inp run-day" aria-label="按日期筛选" value={day} onChange={(e) => setDay(e.target.value)}>
+          <option value="">全部日期（{runs.length} 次）</option>
+          {days.map(([name, count]) => (
+            <option key={name} value={name}>{name}（{count} 次）</option>
+          ))}
+        </select>
+      )}
+      <div role="listbox" aria-label="运行记录">
+        {runs.filter((r) => !day || formatDay(r.started_at) === day).map((r) => (
+          <button
+            key={r.run_id}
+            type="button"
+            role="option"
+            aria-selected={r.run_id === current}
+            className={`run-row${r.run_id === current ? " on" : ""}`}
+            onClick={() => onSelect(r.run_id)}
+          >
+            <RunLine run={r} />
+          </button>
+        ))}
+      </div>
     </>
   );
 }
@@ -165,10 +207,10 @@ function StepResult({ evidence, live }: { evidence: RunStepEvidence; live: boole
     <section className="result" aria-label="步骤结果">
       <p className="result-status">
         <span className={`badge ${tone}`} title={evidence.status}>{label}</span>
-        {evidence.recovered && <span className="badge info">恢复后通过</span>}
+        {evidence.recovered && <span className="badge info">{recoveredText(evidence)}</span>}
         {evidence.failure_code && evidence.failure_code !== "PASS" && <code>{evidence.failure_code}</code>}
       </p>
-      {evidence.reason && <p className="result-reason">{evidence.reason}</p>}
+      {evidence.reason && !evidence.recoveries.length && <p className="result-reason">{evidence.reason}</p>}
       {(evidence.observed_value || !!evidence.expected_values?.length) && (
         <dl className="kv">
           {evidence.observed_value && <div><dt>实测值</dt><dd>{evidence.observed_value}</dd></div>}

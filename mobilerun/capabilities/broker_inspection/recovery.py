@@ -22,6 +22,14 @@ _KNOWN_PAGES = (
     "- page_title_view / qs_name_text showing the broker name = broker"
     " trading home (session ok)\n"
     "- menu_holdings_text 持仓 = broker trading page menus\n"
+    "- 可用资金不足 popup = the app refused the order for lack of cash; no order"
+    " exists. close_funds_popup() dismisses it and shows the buy form again\n"
+    "- couldbuy 可买N股 = buy form; N is the most shares the account can afford"
+    " at the entered price, dietingprice is the limit-down price used\n"
+    "- set_order_quantity(quantity) lowers the quantity on that form: a"
+    " multiple of 100, at least 100, at most N. 100 is the safe default for an"
+    " inspection order; explain the choice with the numbers on screen. The"
+    " macro then places the order again. If N is below 100, return needs_human\n"
 )
 
 

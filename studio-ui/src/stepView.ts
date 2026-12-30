@@ -42,6 +42,10 @@ const TYPE_VIEWS: Record<string, TypeView> = {
     title: () => "核对资金加总",
     detail: (a) => `容差 ${str(a.tolerance ?? 0.01)}${a.continue_on_mismatch ? " · 不一致时继续" : ""}`,
   },
+  verify_order_funds: { icon: "verify", title: () => "检查资金是否足够", detail: (a) => `等待「${str(a.expect_text)}」，资金不足时由 AI 调低数量` },
+  close_funds_popup: { icon: "x", title: () => "关闭资金不足弹窗" },
+  set_order_quantity: { icon: "edit", title: (a) => `把委托数量改为 ${str(a.quantity)} 股` },
+  inspect: { icon: "search", title: () => "重新读取页面" },
   verify_nodes_text_equal: {
     icon: "verify",
     title: () => "核对文本一致",
@@ -86,6 +90,13 @@ export function viewStep(step: StepCard): StepView {
   if (!name) return { icon: type.icon, title: wording, detail: extra, name };
   if (MACHINE_NAME.test(name)) return { icon: type.icon, title: wording, detail: [name, extra].filter(Boolean).join(" · "), name };
   return { icon: type.icon, title: name, detail: wording === name ? extra : wording, name };
+}
+
+/** An action that is not a step of the workflow, such as one the recovery AI chose. */
+export function viewAction(action: Action): StepView {
+  // A refused reply keeps the model's own "action" key.
+  const action_type = str(action.action_type ?? action.action);
+  return viewStep({ action_type, action, title: action_type, summary: "", expected_values: [] as string[] } as StepCard);
 }
 
 /* ---------- control flow the engine really has ---------- */
@@ -151,6 +162,8 @@ export const FIELDS: Record<string, FieldMeta> = {
   status_poll_seconds: { label: "检查间隔（秒）", kind: "number", min: 0 },
   refresh_retries: { label: "刷新上限（次）", kind: "number", min: 0, max: 3, fallback: 1 },
   phase: { label: "核对阶段" },
+  quantity: { label: "委托数量", hint: "可用 {{参数名}} 引用运行参数" },
+  expect_text: { label: "资金足够时出现的按钮", hint: "点「买入」后是「确认买入」，点「确认买入」后是「确定」" },
   cancel_target_text: { label: "优先点击的撤单按钮" },
   allowed_cancel_texts: { label: "允许点击的撤单按钮", hint: "多项用 | 分隔" },
   expected_account_text: { label: "撤单前核对账户", hint: "确认弹窗不是这家券商时取消并重读列表" },
@@ -191,6 +204,7 @@ const BASIC_FIELDS: Record<string, string[]> = {
   ensure_broker_session: ["broker_name", "secret_id"],
   verify_order_status: ["target_texts", "status_texts", "status_wait_seconds", "refresh_retries"],
   cancel_active_order: ["cancel_target_text", "allowed_cancel_texts"],
+  verify_order_funds: ["quantity", "expect_text", "status_wait_seconds"],
   verify_money_sum: ["tolerance", "continue_on_mismatch"],
   verify_nodes_text_equal: ["source_selector"],
   assert_scoped_field: ["target_key", "expected_values", "timeout_s", "max_refreshes"],

@@ -9,21 +9,19 @@ export interface Shot {
   url: string;
 }
 
-const PHASES: Array<[string, string]> = [
-  ["pre", "执行前"],
-  ["branch", "判断条件时"],
-  ["divergence", "偏离时"],
-  ["manual-review", "停下待核对时"],
-  ["post", "执行后"],
-];
-export const phaseLabel = (phase: string) => PHASES.find(([key]) => key === phase)?.[1] ?? phase;
+const PHASES: Record<string, string> = {
+  pre: "执行前",
+  branch: "判断条件时",
+  divergence: "偏离时",
+  recovery: "AI 操作后",
+  "manual-review": "停下待核对时",
+  post: "执行后",
+};
+export const phaseLabel = (phase: string) => PHASES[phase] ?? phase;
 
 export function shotsOf(evidence: RunStepEvidence | undefined, url: (path: string) => string): Shot[] {
-  const found = evidence?.screenshots ?? {};
-  const rank = (phase: string) => PHASES.findIndex(([key]) => key === phase);
-  return Object.keys(found)
-    .sort((a, b) => rank(a) - rank(b))
-    .map((phase) => ({ phase, url: url(found[phase]) }));
+  // The server lists them as they were taken: a step that went off course is seen "before" only once it is back.
+  return Object.entries(evidence?.screenshots ?? {}).map(([phase, path]) => ({ phase, url: url(path) }));
 }
 
 /** Where the step touches the screen. Only recorded coordinates are drawn; selectors resolve at run time. */
@@ -87,7 +85,7 @@ interface StageProps {
 
 /** Compose view: what the step saw last time and what it left behind, side by side. */
 export function ScreenPreview({ step, shots, empty, source }: StageProps & { source: string }) {
-  const pair = shots.length > 1 ? [shots[0], shots[shots.length - 1]] : shots;
+  const pair = shots.length > 1 ? [shots.find((s) => s.phase === "pre") ?? shots[0], shots[shots.length - 1]] : shots;
   return (
     <section className="stage" aria-label="手机画面">
       <div className="stage-floor" style={{ "--count": Math.max(1, pair.length) } as CSSProperties}>
