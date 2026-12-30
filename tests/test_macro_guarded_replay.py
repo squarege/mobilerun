@@ -1,6 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 
+from mobilerun.capabilities import resolve_capabilities
 from mobilerun.macro.replay import MacroPlayer
 from mobilerun.macro.state import normalize_ui_state
 
@@ -370,3 +371,78 @@ def test_tap_selector_optional_succeeds_when_selector_is_absent():
 
     assert success
     assert player.driver.taps == []
+
+
+HEXIN = "com.hexin.plat.android"
+
+
+def _screen(*nodes):
+    """(resource id, text, class, bounds) per node, as Portal returns them."""
+    return {
+        "a11y_tree": [
+            {"resourceId": rid, "text": text, "className": cls, "bounds": bounds, "enabled": True}
+            for rid, text, cls, bounds in nodes
+        ],
+        "phone_state": {"package": HEXIN, "activity": ".Main"},
+        "screen_width": 1080,
+        "screen_height": 2400,
+    }
+
+
+BUY = (f"{HEXIN}:id/menu_buy_text", "买入", "android.widget.TextView", "74,956,142,1006")
+CAMPAIGN = [
+    ("pop-layer-pop-up-one-1", "", "android.view.View", "0,0,1080,2337"),
+    ("", "", "android.widget.ImageButton", "133,630,945,1708"),
+    ("", "", "android.widget.Image", "900,567,945,611"),
+    ("", "不再展示", "android.widget.CheckBox", "420,1761,661,1819"),
+]
+PAGE = (f"{HEXIN}:id/page_title_view", "模拟炒股", "android.widget.TextView", "400,150,700,190")
+
+
+class _Phone(FakeDriver):
+    """Shows `screens` one after another; each tap moves on to the next."""
+
+    async def get_ui_tree(self):
+        return self.states[min(len(self.taps), len(self.states) - 1)]
+
+
+def _tap_that_opens(monkeypatch, screens, **action):
+    async def no_wait(_seconds):
+        return None
+
+    now = iter(range(1000))
+    monkeypatch.setattr("mobilerun.macro.actions.asyncio", SimpleNamespace(sleep=no_wait))
+    monkeypatch.setattr("mobilerun.macro.actions.time", SimpleNamespace(monotonic=lambda: next(now)))
+    player = MacroPlayer(
+        delay_between_actions=0,
+        state_poll_interval=0.01,
+        action_set=resolve_capabilities(["broker_inspection"]),
+    )
+    player.driver = _Phone(screens)
+    step = {
+        "action_type": "tap_selector",
+        "selector": {"resource_id": BUY[0]},
+        "opens": {"resource_id": PAGE[0], "text": PAGE[1]},
+        **action,
+    }
+    ok = asyncio.run(player.replay_macro({"macro_schema_version": "2.0", "description": "", "actions": [step]}))
+    return ok, player.driver.taps
+
+
+def test_tap_is_repeated_after_a_campaign_popup_swallowed_it(monkeypatch):
+    popup = _screen(*CAMPAIGN, BUY)
+    ok, taps = _tap_that_opens(monkeypatch, [_screen(BUY), popup, _screen(BUY), _screen(PAGE)])
+    assert ok
+    assert taps == [(108, 981), (922, 589), (108, 981)]
+
+
+def test_tap_lost_by_a_loading_page_is_repeated(monkeypatch):
+    ok, taps = _tap_that_opens(monkeypatch, [_screen(BUY), _screen(BUY), _screen(PAGE)])
+    assert ok
+    assert taps == [(108, 981)] * 2
+
+
+def test_high_risk_tap_is_never_repeated(monkeypatch):
+    ok, taps = _tap_that_opens(monkeypatch, [_screen(BUY)], risk="high")
+    assert not ok
+    assert taps == [(108, 981)]

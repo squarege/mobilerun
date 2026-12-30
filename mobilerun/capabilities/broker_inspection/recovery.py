@@ -142,6 +142,18 @@ def known_overlay_action(state):
     )
     if not has_overlay:
         return None
+    if "不再展示" in texts:
+        # Campaign card: its ✕ is the only small image, above the card's right corner.
+        crosses = [
+            bounds
+            for node in nodes
+            if node.get("class") in {"Image", "android.widget.Image"}
+            and 0 < (bounds := node.get("bounds") or {}).get("right", 0) - bounds.get("left", 0) <= 160
+            and 0 < bounds.get("bottom", 0) - bounds.get("top", 0) <= 160
+        ]
+        if len(crosses) != 1:
+            return None
+        return {"action_type": "tap", "x": crosses[0]["center_x"], "y": crosses[0]["center_y"]}
     screen = state.get("screen") or {}
     width = float(screen.get("width") or 1080)
     height = float(screen.get("height") or 2400)

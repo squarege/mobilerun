@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 
-from mobilerun.macro.action_spec import ActionSpec
+from mobilerun.macro.action_spec import ActionSpec, action_name
 from mobilerun.macro.assertions import assert_scoped_field
 
 logger = logging.getLogger(__name__)
@@ -116,7 +116,47 @@ async def tap_selector(player, driver, action, current_state):
         bounds["center_y"],
     )
     result = await driver.tap(bounds["center_x"], bounds["center_y"])
-    return result is not False
+    if result is False:
+        return False
+    return not action.get("opens") or await _tap_opened(player, driver, action)
+
+
+async def _tap_opened(player, driver, action):
+    """Wait for what the tap opens. A popup or a page still loading can swallow the tap, so it may be repeated."""
+
+    def find(state, selector):
+        return [n for n in state["nodes"] if all(n.get(k) == v for k, v in selector.items())]
+
+    # An order may have gone through unseen, so a high-risk tap is only watched, never repeated.
+    repeatable = not player._is_high_risk(action)
+    deadline = time.monotonic() + float(action.get("opens_timeout", 10))
+    tap_again_at = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        state = await player.get_current_state_snapshot()
+        popup = repeatable and next(
+            (a for rules in player.recovery_rules if rules.applies_to(state) and (a := rules.known_action(state))),
+            None,
+        )
+        if popup:
+            logger.info("🧹 Closing a known popup: %s", popup)
+            player.journal.append("popup_closed", action=popup)
+            await player.action_specs[action_name(popup)].handler(player, driver, popup, state)
+            await asyncio.sleep(0.5)
+            tap_again_at = 0
+            continue
+        if find(state, action["opens"]):
+            await asyncio.sleep(0.3)  # still sliding in: a tap on it now would be lost
+            return True
+        target = find(state, action["selector"])
+        if repeatable and time.monotonic() >= tap_again_at and len(target) == 1:
+            logger.info("🔁 Nothing opened, tapping %s again", action["selector"])
+            await driver.tap(target[0]["bounds"]["center_x"], target[0]["bounds"]["center_y"])
+            tap_again_at = time.monotonic() + 3
+        await asyncio.sleep(0.2)
+    seen = "、".join(str(n["text"]) for n in state["nodes"] if n.get("text"))[:300]
+    player.action_error = f"点击后没有出现 {action['opens']}"
+    logger.error("❌ %s; on screen: %s", player.action_error, seen)
+    return False
 
 
 async def swipe(player, driver, action, current_state):
