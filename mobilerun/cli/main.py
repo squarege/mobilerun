@@ -56,6 +56,7 @@ from mobilerun.cli.configure_wizard import (
     ConfigureWizardCallbacks,
     run_configure_wizard,
 )
+from mobilerun.cli.credentials_commands import credentials_cli
 from mobilerun.cli.device_commands import (
     CLOUD_API_KEY_ENV,
     DEFAULT_CLOUD_BASE_URL,
@@ -1101,6 +1102,7 @@ cli.add_command(workflow_cli, name="workflow")
 
 # Add device action commands as a subgroup
 cli.add_command(device_cli, name="device")
+cli.add_command(credentials_cli, name="credentials")
 
 
 @cli.command()

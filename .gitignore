@@ -32,6 +32,8 @@ config.yaml
 
 credentials.yaml
 **/credentials.yaml
+credentials.key
+**/credentials.key
 !**/credentials_example.yaml
 
 .*/

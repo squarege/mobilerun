@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 import yaml
@@ -7,6 +8,12 @@ from mobilerun.config_manager.path_resolver import PathResolver
 from mobilerun.credential_manager.credential_manager import (
     CredentialManager,
     CredentialNotFoundError,
+)
+from mobilerun.credential_manager.secret_box import (
+    CredentialDecryptionError,
+    decrypt_value,
+    is_encrypted,
+    load_master_key,
 )
 
 logger = logging.getLogger("mobilerun")
@@ -25,6 +32,8 @@ class FileCredentialManager(CredentialManager):
             credentials: Either dict or string (file path) or CredentialsConfig
         """
         self.path: Optional[str] = None
+        self._master_key: Optional[bytes] = None
+        self._master_key_loaded = False
         self.secrets = self._load(credentials)
 
         if self.path:
@@ -56,12 +65,41 @@ class FileCredentialManager(CredentialManager):
         logger.warning(f"Unknown credentials type: {type(credentials)}")
         return {}
 
+    def _master_key_bytes(self, credentials_path: Optional[Path] = None) -> bytes:
+        if not self._master_key_loaded:
+            self._master_key = load_master_key(credentials_path=credentials_path)
+            self._master_key_loaded = True
+        if self._master_key is None:
+            raise CredentialDecryptionError(
+                "Encrypted credentials found but no key is configured. "
+                "Provide MOBILERUN_CREDENTIAL_KEY, MOBILERUN_CREDENTIAL_KEY_FILE, "
+                "or a credentials.key file next to the credentials file."
+            )
+        return self._master_key
+
+    def _decode_value(
+        self,
+        secret_id: str,
+        value: str,
+        *,
+        credentials_path: Optional[Path] = None,
+    ) -> str:
+        if not is_encrypted(value):
+            return value
+        key = self._master_key_bytes(credentials_path)
+        try:
+            return decrypt_value(value, key)
+        except CredentialDecryptionError as exc:
+            raise CredentialDecryptionError(
+                f"Failed to decrypt secret '{secret_id}': {exc}"
+            ) from exc
+
     def _load_from_dict(self, credentials_dict: dict) -> Dict[str, str]:
         """Load credentials from in-memory dict."""
         secrets = {}
         for secret_id, secret_value in credentials_dict.items():
             if isinstance(secret_value, str) and secret_value:
-                secrets[secret_id] = secret_value
+                secrets[secret_id] = self._decode_value(secret_id, secret_value)
             else:
                 logger.warning(
                     f"Skipped invalid secret: {secret_id} (type={type(secret_value)})"
@@ -100,7 +138,12 @@ class FileCredentialManager(CredentialManager):
                 value = secret_data
 
             if enabled and value:
-                secrets[secret_id] = value
+                if not isinstance(value, str):
+                    logger.warning(f"Skipped invalid credential value for {secret_id}")
+                    continue
+                secrets[secret_id] = self._decode_value(
+                    secret_id, value, credentials_path=path
+                )
                 logger.debug(f"Loaded secret: {secret_id}")
             else:
                 logger.debug(
