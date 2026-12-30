@@ -25,7 +25,10 @@ def compare_states(
     for field in ("package", "activity"):
         saved_value = saved_phone.get(field)
         current_value = current_phone.get(field)
-        if saved_value and current_value and saved_value != current_value:
+        # An expected package/activity must be observed, not merely absent from
+        # a stale or degraded tree (e.g. a notification-shade dump with package
+        # null used to pass this guard).
+        if saved_value and current_value != saved_value:
             return StateMatchResult(
                 False,
                 0.0,

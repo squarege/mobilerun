@@ -39,6 +39,9 @@ SCHEDULE_KINDS = ("staged_broker_inspection", "workflow")
 # device turns into hundreds of identical alert pushes. Send the first failure, any
 # change of reason, then at most one reminder per this many seconds.
 DEFAULT_PREFLIGHT_ALERT_THROTTLE_S = 300.0
+# Notification dispatch is a side channel; a blocked push endpoint must never
+# freeze the scheduler event loop and delay device recovery or stage runs.
+DEFAULT_NOTIFIER_TIMEOUT_S = 30.0
 # The all-clear goes out while a stage is waiting to start, and the push script has no time limit of its own.
 RECOVERY_NOTICE_MAX_S = 3.0
 
@@ -210,6 +213,7 @@ def default_schedules_config() -> dict[str, Any]:
             "alert_groups": [],
             "users": [],
             "proxy": "",
+            "timeout_s": DEFAULT_NOTIFIER_TIMEOUT_S,
         },
         "schedules": [],
     }
@@ -255,6 +259,7 @@ def validate_schedules_config(raw: Any) -> dict[str, Any]:
             str(u).strip() for u in (raw_notifier.get("alert_users") or []) if str(u).strip()
         ],
         "proxy": str(raw_notifier.get("proxy") or "").strip(),
+        "timeout_s": _notifier_timeout(raw_notifier.get("timeout_s")),
     }
 
     raw_schedules = raw.get("schedules")
@@ -655,6 +660,18 @@ class ScheduleStore:
         }
 
 
+def _notifier_timeout(value: Any) -> float:
+    if value is None:
+        return DEFAULT_NOTIFIER_TIMEOUT_S
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("notifier.timeout_s must be a number of seconds") from exc
+    if timeout < 0:
+        raise ValueError("notifier.timeout_s must not be negative")
+    return timeout
+
+
 class ExternalNotifier:
     """Dynamically loads an out-of-repo local push module (e.g. push_pic.py) when enabled."""
 
@@ -669,6 +686,7 @@ class ExternalNotifier:
         self.users = list(config.get("users") or [])
         self.alert_users = list(config.get("alert_users") or [])
         self.proxy = str(config.get("proxy") or "").strip() or os.environ.get("MOBILERUN_PUSH_PROXY", "")
+        self.timeout_s = _notifier_timeout(config.get("timeout_s"))
         self._cached_module: Any = None
         self._cached_mtime: Optional[int] = None
 
@@ -757,9 +775,18 @@ class ExternalNotifier:
                 mod.push_img(image_path.name, str(image_path), users, groups)
 
         try:
-            await asyncio.to_thread(_dispatch)
+            dispatch = asyncio.to_thread(_dispatch)
+            if self.timeout_s > 0:
+                await asyncio.wait_for(dispatch, timeout=self.timeout_s)
+            else:
+                await dispatch
             record["sent"] = True
             logger.info("📣 Notification sent (alert=%s, groups=%d)", alert, len(groups))
+        except asyncio.TimeoutError:
+            record["error"] = (
+                f"TimeoutError: notification dispatch timed out after {self.timeout_s:g}s"
+            )
+            logger.error("❌ Notification dispatch failed: %s", record["error"])
         except Exception as exc:
             record["error"] = f"{type(exc).__name__}: {exc}"
             logger.error("❌ Notification dispatch failed: %s", record["error"])
@@ -1541,7 +1568,7 @@ class ScheduleRunner:
             and recent_prewarm.get("status") == "SUCCESS"
             and (time.time() - float(recent_prewarm.get("finished_at") or 0)) < 240
         )
-        warm_pkg = _workflow_package(self.registry, wf_id) if stage in {"login", "cancel", "verify"} else None
+        warm_pkg = _workflow_package(self.registry, wf_id) if stage in {"login", "place", "cancel", "verify"} else None
         ok, pf_notes = await self._preflight_fn(
             device,
             run_doctor=bool(preflight_cfg.get("doctor", True)) and not prewarm_fresh,

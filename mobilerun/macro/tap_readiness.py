@@ -32,7 +32,18 @@ _READINESS_RETRY_BACKOFF_S = 2.0
 _TRANSIENT_OBSERVATION_MARKERS = (
     "Portal observation failed",
     "Portal returned a degraded observation",
+    "startup overlay still visible",
+    # A stale accessibility snapshot may report the notification shade or
+    # launcher while the real screen is already the broker splash. Re-check
+    # with a fresh window instead of hard-blocking the guarded tap.
+    "target app is not ready",
 )
+
+# Bring the target app back to the foreground when observations persistently
+# disagree on the foreground package. Relaunching an existing task is
+# idempotent and does not touch business state.
+_APP_POKE_DELAY_S = 1.0
+_APP_POKE_INTERVAL_S = 8.0
 
 
 def _adb_state_fallback(driver):
@@ -53,6 +64,20 @@ async def _observe_via_adb(fallback, remaining_s):
     if not isinstance(raw, dict) or raw.get("error") or "a11y_tree" not in raw:
         return None, "invalid state"
     return raw, ""
+
+
+async def _poke_target_app(driver, package):
+    device = getattr(driver, "device", None)
+    shell = getattr(device, "shell", None) if device is not None else None
+    if not callable(shell):
+        return False
+    try:
+        await asyncio.wait_for(shell(f"monkey -p {package} 1"), timeout=5.0)
+        logger.warning("Target app not in foreground; relaunched %s", package)
+        return True
+    except Exception as exc:
+        logger.debug("Target app relaunch failed: %s", exc)
+        return False
 
 
 async def _recover_portal(driver):
@@ -85,6 +110,7 @@ async def wait_for_tap_target(
     deadline = loop.time() + timeout
     reason = "no fresh Portal observation"
     prefer_fallback = False
+    last_poke = loop.time() - _APP_POKE_INTERVAL_S + _APP_POKE_DELAY_S
     while (remaining := deadline - loop.time()) > 0:
         raw = None
         if prefer_fallback and adb_fallback is not None:
@@ -121,6 +147,10 @@ async def wait_for_tap_target(
                 state = normalize_ui_state(raw)
                 if state["phone_state"].get("package") != policy.package:
                     reason = "target app is not ready"
+                    now = loop.time()
+                    if now - last_poke >= _APP_POKE_INTERVAL_S:
+                        last_poke = now
+                        await _poke_target_app(driver, policy.package)
                 elif policy.screen_blocked(state):
                     reason = "startup overlay still visible"
                 elif (expected := action.get("pre_state")) and not compare_states(
@@ -138,8 +168,9 @@ async def wait_for_tap_target(
         and reason
         and any(marker in reason for marker in _TRANSIENT_OBSERVATION_MARKERS)
     ):
-        # The selector is likely present; Portal's snapshot RPC momentarily hung.
-        # Give it a fresh window instead of hard-blocking the guarded tap.
+        # The selector is likely present; Portal's snapshot may have been stale
+        # or its RPC momentarily wedged. Give it a fresh window instead of
+        # hard-blocking the guarded tap on a transient observation.
         await asyncio.sleep(_READINESS_RETRY_BACKOFF_S)
         return await wait_for_tap_target(
             driver,

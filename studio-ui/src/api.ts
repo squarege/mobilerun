@@ -127,6 +127,7 @@ export const api = {
       profile_source?: string | null;
       profile_id?: string | null;
       params?: Record<string, string>;
+      on_divergence?: "stop" | "recover";
     }
   ) =>
     req<TrialInfo>(

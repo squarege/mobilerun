@@ -102,6 +102,7 @@ class ScopedRecoveryAgent:
         next_action = remaining[1] if len(remaining) > 1 else None
 
         phase = (context.get("divergence") or {}).get("phase", "pre")
+        guarded_step = bool(context.get("guarded_step"))
 
         def checkpoint(state, *, before_action=False):
             if (not failed_action or self._side_effect_executed
@@ -109,9 +110,15 @@ class ScopedRecoveryAgent:
                 return None
             # At entry, do not blind-retry an action that just failed. A
             # domain verifier or a restored postcondition can prove completion.
-            candidates = (True,) if before_action or phase == "post" else (True, False)
+            # A guarded step is only ever rejoined at its precondition; the
+            # executor replays the guarded tap through its readiness guard.
+            if guarded_step:
+                candidates = (False,)
+            else:
+                candidates = (True,) if before_action or phase == "post" else (True, False)
             for completed in candidates:
-                if before_action and phase != "post" and not self.player.completion_verifier(failed_action):
+                if (before_action and phase != "post" and not guarded_step
+                        and not self.player.completion_verifier(failed_action)):
                     continue
                 verified, reason = self.player._recovery_rejoin_evidence(
                     failed_action, next_action, state, completed=completed
@@ -146,6 +153,12 @@ class ScopedRecoveryAgent:
         # One final model decision is allowed after the last device action, so
         # exhausting the action budget doesn't discard a successful last action.
         allowed_actions = recovery_actions(self.player.action_specs)
+        if guarded_step:
+            # A coordinate tap during guarded recovery could bypass the
+            # explicit readiness guard; selectors still pass through it.
+            allowed_actions = {
+                kind: fields for kind, fields in allowed_actions.items() if kind != "tap"
+            }
         for _ in range(max_actions * 2 + 1):
             prompt = self._prompt(
                 {**context, "recovery_history": self._history},
@@ -197,7 +210,9 @@ class ScopedRecoveryAgent:
                 outcome = self._outcome(
                     True,
                     reason or "recovery requested rejoin verification",
-                    completed_step=payload.get("completed_step") is True,
+                    completed_step=(
+                        False if guarded_step else payload.get("completed_step") is True
+                    ),
                     lesson=str(payload.get("lesson") or reason),
                 )
                 if failed_action:
@@ -278,12 +293,16 @@ class ScopedRecoveryAgent:
             if key not in {"action", "reason", "lesson", "completed_step"}
         }
         operation = payload.get("action", payload.get("action_type"))
+        if (
+            operation == "tap"
+            and payload.get("selector")
+            and "tap_selector" in allowed_actions
+        ):
+            action["action_type"] = "tap_selector"
+            operation = "tap_selector"
         if not isinstance(operation, str) or operation not in allowed_actions:
             raise ValueError(f"unsupported recovery action: {operation!r}")
         action["action_type"] = operation
-        if operation == "tap" and payload.get("selector"):
-            action["action_type"] = "tap_selector"
-            operation = "tap_selector"
         if operation == "wait":
             action["duration"] = max(
                 0.0, min(float(payload.get("seconds", payload.get("duration", 0.5))), 30.0)
@@ -438,8 +457,18 @@ class ScopedRecoveryAgent:
                 "current_state": current_state,
                 "actions_used": actions,
                 "action_limit": limit,
+                "guarded_step": bool(context.get("guarded_step")),
             }
         )
+        guarded_note = ""
+        if context.get("guarded_step"):
+            guarded_note = (
+                "This failed step is a GUARDED tap (its readiness guard was not met). "
+                "Do not use coordinate taps and do not mark completed_step=true. Restore the "
+                "target app and page context (launch the app, dismiss overlays, navigate back) "
+                "and return action=done with completed_step=false; the executor will replay "
+                "the guarded tap through the same readiness guard. "
+            )
         return (
             "You are a mobile workflow recovery agent with full device action capability.\n"
             "Understand the overall goal, every step's intent, the divergence, notes, and previous results.\n"
@@ -457,7 +486,8 @@ class ScopedRecoveryAgent:
             '{"reason":"Fill the search field","action":"input_text","text":"query","clear":true}\n'
             '{"reason":"Open search","action":"tap","x":100,"y":200}\n'
             '{"reason":"Open search","action":"tap","selector":{"resource_id":"..."}}\n'
-            "Finish with action=done, completed_step=false after restoring the failed step's precondition; "
+            + guarded_note
+            + "Finish with action=done, completed_step=false after restoring the failed step's precondition; "
             "or completed_step=true after actually completing only that failed step. The executor will verify "
             "the postcondition (or the next step's distinct precondition) before skipping its replay. "
             "Never redo verified steps or execute later steps. Never retry an action with unknown side effects. "

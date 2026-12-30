@@ -776,3 +776,28 @@ def test_daemon_heartbeat_keeps_updating_while_a_stage_is_running(tmp_path):
             await task
 
     asyncio.run(scenario())
+
+
+def test_external_notifier_times_out_instead_of_blocking_scheduler(tmp_path):
+    import time as _time
+
+    mod = tmp_path / "slow_push.py"
+    mod.write_text("import time\ndef push_msg(message, users, groups):\n    time.sleep(0.5)\n")
+    notifier = ExternalNotifier(
+        {
+            "enabled": True,
+            "module_path": str(mod),
+            "alert_groups": ["g"],
+            "timeout_s": 0.05,
+        }
+    )
+    async def _run():
+        started = _time.monotonic()
+        record = await notifier.send(message="alert", alert=True)
+        return record, _time.monotonic() - started
+
+    record, elapsed = asyncio.run(_run())
+
+    assert record["sent"] is False
+    assert "timed out" in record["error"]
+    assert elapsed < 0.4

@@ -578,7 +578,14 @@ def create_studio_app(
             device = body.get("device")
             if not isinstance(device, str) or not device.strip():
                 raise ControlPlaneError("DEVICE_REQUIRED", "请选择一台在线设备")
-            on_divergence = str(body.get("on_divergence") or "stop")
+            # Default to the workflow's own policy: recover workflows (e.g.
+            # broker place/verify) get AI recovery during live trials too,
+            # while stop workflows (e.g. cancel) keep failing fast.
+            raw_on_divergence = body.get("on_divergence")
+            policy = wf.get("policy") if isinstance(wf.get("policy"), dict) else {}
+            if raw_on_divergence in (None, ""):
+                raw_on_divergence = policy.get("on_divergence") or "stop"
+            on_divergence = str(raw_on_divergence)
             if on_divergence not in {"stop", "recover"}:
                 raise ControlPlaneError("BAD_REQUEST", "on_divergence 仅支持 stop 或 recover")
             revision = _required_revision(body)

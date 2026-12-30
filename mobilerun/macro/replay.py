@@ -566,8 +566,21 @@ class MacroPlayer:
         return relative_path
 
     def _tap_readiness_for(self, action):
-        if action_name(action) == "tap_selector":
-            return next((rule for rule in self.tap_readiness if rule.selector == action.get("selector")), None)
+        if action_name(action) != "tap_selector":
+            return None
+        selector = action.get("selector")
+        if not isinstance(selector, dict) or not selector:
+            return None
+        for rule in self.tap_readiness:
+            if rule.selector == selector:
+                return rule
+            # A model-supplied selector may be less specific than the recorded
+            # one (e.g. text only); if it targets the guarded control it must
+            # still pass the same readiness guard.
+            if rule.selector and all(
+                rule.selector.get(key) == value for key, value in selector.items()
+            ):
+                return rule
         return None
 
     async def replay_action(
@@ -924,8 +937,90 @@ class MacroPlayer:
             )
             self._last_assertion_verdict = None
             success = completed_by_recovery or await self.replay_action(action, current_state=current_state)
+            while (
+                not success
+                and guarded_tap
+                and not completed_by_recovery
+                and not self._is_high_risk(action)
+                and self.on_mismatch == "recover"
+                and self.recovery_runner is not None
+                and result.recovery_attempts < self.max_recoveries
+            ):
+                # The guard itself can never be bypassed, but AI recovery may
+                # restore the precondition (foreground app, dismissed overlay,
+                # page context). Coordinate taps and completion claims are
+                # disabled for the guarded step, and the recorded guarded tap is
+                # always replayed through the same readiness guard afterwards.
+                readiness_reason = getattr(self, "_last_tap_readiness_reason", "")
+                failure_reason = "guarded tap target not ready or tap failed"
+                if readiness_reason:
+                    failure_reason = f"{failure_reason} ({readiness_reason})"
+                try:
+                    failure_state = await self.get_current_state_snapshot()
+                except Exception:
+                    failure_state = current_state or {}
+                self.last_divergence = {
+                    "step": step_number,
+                    "step_index": step_index,
+                    "action_type": action_type,
+                    "phase": "guard",
+                    "reason": failure_reason,
+                    "score": None,
+                    "expected_pre_state": action.get("pre_state") or {},
+                    "observed_state": failure_state or {},
+                    "last_verified_checkpoint": result.last_verified_checkpoint,
+                    "remaining_actions": remaining_actions,
+                }
+                divergence_artifacts = await self._capture_artifacts(
+                    step_index, "divergence", failure_state
+                )
+                self.journal.append("divergence", **self.last_divergence, **divergence_artifacts)
+                logger.warning(
+                    "⚠️ Step %s/%s diverged: %s",
+                    step_number,
+                    result.total_steps,
+                    self.last_divergence["reason"],
+                )
+                outcome = await self._attempt_step_recovery(result, description, action)
+                if outcome.agent_actions > self.max_recovery_actions:
+                    return self._failed_result(
+                        result, offset, "recovery action budget exceeded"
+                    )
+                if not outcome.recovered:
+                    failure_status = (
+                        "UNKNOWN_OUTCOME"
+                        if outcome.status == "UNKNOWN_OUTCOME"
+                        else "BLOCKED"
+                    )
+                    return self._failed_result(
+                        result,
+                        offset,
+                        outcome.reason or outcome.status,
+                        status=failure_status,
+                    )
+                if outcome.status == "RECOVERED_TO_CHECKPOINT" and (
+                    outcome.checkpoint is None or outcome.checkpoint != step_index
+                ):
+                    return self._failed_result(
+                        result,
+                        offset,
+                        "recovery may only resume at the failed step without an explicit verifier",
+                    )
+                # A guarded tap can only be completed by replay_action passing
+                # its readiness guard, never by a recovery completion claim.
+                outcome.metadata["completed_step"] = False
+                rejoined, current_state, _ = await self._verify_recovery_rejoin(
+                    outcome, action, next_action, step_index, phase="guard"
+                )
+                if not rejoined:
+                    return self._failed_result(
+                        result, offset, "recovery rejoin verification failed", status="BLOCKED"
+                    )
+                verified_recoveries.append(outcome)
+                recovered = True
+                success = await self.replay_action(action, current_state=current_state)
             if not success and guarded_tap:
-                # Do not let coordinate-based AI recovery bypass the explicit tap guard.
+                # Guarded tap still not ready after any recovery attempts.
                 self.journal.append("step", index=step_index, step=step_number,
                                     status="BLOCKED", action_type=action_type)
                 readiness_reason = getattr(self, "_last_tap_readiness_reason", "")
@@ -1307,6 +1402,7 @@ class MacroPlayer:
             description=description, divergence=divergence,
             current_state=divergence["observed_state"], remaining_actions=divergence["remaining_actions"],
             failed_step_index=step_index, failed_step_action=action,
+            guarded_step=self._tap_readiness_for(action) is not None,
             last_verified_checkpoint=result.last_verified_checkpoint,
             recovery_attempts=result.recovery_attempts,
             recovery_budget={"max_recoveries": self.max_recoveries,

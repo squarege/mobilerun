@@ -1166,3 +1166,44 @@ def test_diff_lists_only_the_policy_values_that_changed(tmp_path):
     )
     assert patched.status_code == 200, patched.text
     assert patched.json()["diff"]["summary_lines"] == ["执行策略：delay_between_actions None → 0.5"]
+
+
+def test_studio_trial_defaults_divergence_from_workflow_policy(tmp_path):
+    import time
+    from mobilerun.macro.contracts import RunResult
+
+    app = create_studio_app(tmp_path / "workflows", startup_token="")
+    registry = app.state.control_plane.registry
+    app.state.control_plane.list_devices = AsyncMock(
+        return_value=[{"serial": "dev-1", "state": "device"}],
+    )
+    registry.run = AsyncMock(return_value=RunResult(status="MACRO_SUCCESS"))
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/workflows",
+            json={"id": "recover-demo", "steps": [{"action_type": "wait", "duration": 0.1, "pre_state": {}}]},
+        ).json()
+        patched = client.post(
+            "/api/workflows/recover-demo/versions/1/patch",
+            json={
+                "revision": created["revision"],
+                "operations": [
+                    {"op": "update_metadata", "fields": {"policy": {"on_divergence": "recover"}}}
+                ],
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        detail = client.get("/api/workflows/recover-demo").json()
+        started = client.post(
+            "/api/workflows/recover-demo/versions/1/trial",
+            json={"device": "dev-1", "revision": detail["revision"]},
+        )
+        assert started.status_code == 202, started.text
+        trial_id = started.json()["trial_id"]
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if client.get(f"/api/trials/{trial_id}").json()["status"] != "RUNNING":
+                break
+            time.sleep(0.02)
+        assert registry.run.await_args.kwargs["on_divergence"] == "recover"
+        assert started.json()["on_divergence"] == "recover"

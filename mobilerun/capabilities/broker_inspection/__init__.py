@@ -38,7 +38,8 @@ ACTIONS = {
     ),
     "dismiss_new_share_popup": ActionSpec(
         actions.dismiss_new_share_popup,
-        recovery_fields=None,
+        # Safe, idempotent overlay handling: let recovery invoke it directly.
+        recovery_fields=(),
         describe=lambda action: str(
             action.get("label") or action.get("intent") or "关闭新股批量申购弹窗"
         ),

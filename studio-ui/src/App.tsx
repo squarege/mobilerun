@@ -823,6 +823,7 @@ export default function App() {
         profile_source: options.profile_source,
         profile_id: options.profile_id,
         params: options.params,
+        on_divergence: options.on_divergence,
       });
       runningTrialIdRef.current = res.trial_id;
       setRunningTrialId(res.trial_id);

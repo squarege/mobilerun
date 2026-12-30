@@ -4,13 +4,19 @@ import type {
   WorkflowDetail,
   WorkflowTrialSpec,
 } from "../types";
-import { Dialog, Disclosure, Field, Icon } from "./ui";
+import { Dialog, Disclosure, Field, Icon, Segmented } from "./ui";
 
 export interface TrialLaunchOptions {
   profile_source?: string | null;
   profile_id?: string | null;
   params?: Record<string, string>;
+  on_divergence?: "stop" | "recover";
 }
+
+const TRIAL_DIVERGENCE_OPTIONS = [
+  { value: "recover", label: "尝试恢复", title: "recover：页面偏离预期时由恢复 Agent 尝试回到正轨" },
+  { value: "stop", label: "立即停止", title: "stop：页面偏离预期时立刻停止，优先速度与安全" },
+];
 
 interface TrialDialogProps {
   workflow: WorkflowDetail;
@@ -113,6 +119,9 @@ export const TrialDialog: React.FC<TrialDialogProps> = ({
     if (availableProfiles.length === 1) return availableProfiles[0].id;
     return "";
   });
+  const [onDivergence, setOnDivergence] = useState<"stop" | "recover">(() =>
+    workflow.policy?.on_divergence === "recover" ? "recover" : "stop"
+  );
   const [paramValues, setParamValues] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
     for (const param of spec.parameters) {
@@ -182,6 +191,7 @@ export const TrialDialog: React.FC<TrialDialogProps> = ({
       profile_source: profileId ? profileSource : null,
       profile_id: profileId || null,
       params: cleanedParams,
+      on_divergence: onDivergence,
     });
   };
 
@@ -246,6 +256,18 @@ export const TrialDialog: React.FC<TrialDialogProps> = ({
         </>
       }
     >
+      <Field
+        label="页面偏离时"
+        hint="recover：由恢复 Agent 尝试回到正轨；stop：立即停止"
+      >
+        <Segmented
+          ariaLabel="试跑：页面偏离时"
+          value={onDivergence}
+          options={TRIAL_DIVERGENCE_OPTIONS}
+          onChange={(v) => setOnDivergence(v as "stop" | "recover")}
+        />
+      </Field>
+
       {profileSource && (
         <Field
           label={sourceMeta.label}

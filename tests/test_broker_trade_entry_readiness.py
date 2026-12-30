@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mobilerun.capabilities import resolve_capabilities
+from mobilerun.macro.contracts import RecoveryOutcome
 from mobilerun.macro.replay import MacroPlayer
 from mobilerun.macro.state import MACRO_SCHEMA_VERSION
 
@@ -63,11 +64,106 @@ def test_trade_waits_for_unique_enabled_parent_and_clear_page():
 
 
 @pytest.mark.parametrize("blocked", [tree(overlay=True), tree(copies=2), tree(enabled=False)])
-def test_unready_trade_entry_times_out_without_tap_or_ai(blocked):
-    result, driver = run_replay([blocked] * 4, seconds=0.04)
+def test_unready_trade_entry_times_out_without_tap_but_allows_ai_recovery(monkeypatch, blocked):
+    from mobilerun.macro import tap_readiness
+
+    monkeypatch.setattr(tap_readiness, "_MAX_READINESS_RETRIES", 0)
+    driver = SimpleNamespace(
+        portal=SimpleNamespace(get_state=AsyncMock(return_value=blocked)),
+        tap=AsyncMock(return_value=True),
+        get_ui_tree=AsyncMock(return_value=blocked),
+    )
+
+    recover = AsyncMock(return_value=RecoveryOutcome.unrecoverable("precondition not restored"))
+    player = MacroPlayer(
+        action_set=resolve_capabilities(["broker_inspection"]),
+        on_mismatch="recover", recovery_runner=recover, delay_between_actions=0,
+    )
+    player.driver = driver
+    macro = {"macro_schema_version": MACRO_SCHEMA_VERSION, "actions": [
+        {"action_type": "tap_selector", "selector": SELECTOR, "target_ready_seconds": 0.04},
+    ]}
+    result = asyncio.run(player.replay_macro_result(macro))
 
     assert result.status == "BLOCKED"
-    assert "not ready" in result.failure_reason
+    driver.tap.assert_not_awaited()
+    recover.assert_awaited_once()
+    assert recover.await_args.kwargs["guarded_step"] is True
+
+
+def test_guarded_tap_replays_through_guard_after_ai_recovery_restores_precondition(monkeypatch):
+    from mobilerun.macro import tap_readiness
+
+    monkeypatch.setattr(tap_readiness, "_MAX_READINESS_RETRIES", 0)
+    ready = {"value": False}
+
+    async def get_state():
+        return tree() if ready["value"] else tree(package="android")
+
+    async def recover(**context):
+        assert context["guarded_step"] is True
+        ready["value"] = True
+        return RecoveryOutcome.recovered_to_same_step(reason="brought broker app forward")
+
+    driver = SimpleNamespace(
+        portal=SimpleNamespace(get_state=AsyncMock(side_effect=get_state)),
+        tap=AsyncMock(return_value=True),
+        get_ui_tree=AsyncMock(side_effect=lambda: tree() if ready["value"] else tree(package="android")),
+    )
+    recover = AsyncMock(side_effect=recover)
+    player = MacroPlayer(
+        action_set=resolve_capabilities(["broker_inspection"]),
+        on_mismatch="recover", recovery_runner=recover, delay_between_actions=0,
+    )
+    player.driver = driver
+    macro = {"macro_schema_version": MACRO_SCHEMA_VERSION, "actions": [
+        {
+            "action_type": "tap_selector",
+            "selector": SELECTOR,
+            "pre_state": {"phone_state": {"package": PACKAGE}},
+            "target_ready_seconds": 0.04,
+        },
+    ]}
+    result = asyncio.run(player.replay_macro_result(macro))
+
+    assert result.success, result.failure_reason
+    recover.assert_awaited_once()
+    driver.tap.assert_awaited_once_with(630, 2270)
+
+
+def test_guarded_recovery_cannot_claim_completion_without_passing_guard(monkeypatch):
+    from mobilerun.macro import tap_readiness
+
+    monkeypatch.setattr(tap_readiness, "_MAX_READINESS_RETRIES", 0)
+    blocked = tree(package="android")
+    driver = SimpleNamespace(
+        portal=SimpleNamespace(get_state=AsyncMock(return_value=blocked)),
+        tap=AsyncMock(return_value=True),
+        get_ui_tree=AsyncMock(return_value=blocked),
+    )
+
+    async def recover(**context):
+        return RecoveryOutcome.recovered_to_same_step(
+            reason="done", completed_step=True
+        )
+
+    recover = AsyncMock(side_effect=recover)
+    player = MacroPlayer(
+        action_set=resolve_capabilities(["broker_inspection"]),
+        on_mismatch="recover", recovery_runner=recover, delay_between_actions=0,
+    )
+    player.driver = driver
+    macro = {"macro_schema_version": MACRO_SCHEMA_VERSION, "actions": [
+        {
+            "action_type": "tap_selector",
+            "selector": SELECTOR,
+            "pre_state": {"phone_state": {"package": PACKAGE}},
+            "target_ready_seconds": 0.04,
+        },
+    ]}
+    result = asyncio.run(player.replay_macro_result(macro))
+
+    assert result.status == "BLOCKED"
     driver.tap.assert_not_awaited()
 
 
@@ -149,8 +245,7 @@ def test_portal_timeout_and_adb_failure_reports_root_cause(monkeypatch):
     )
     player = MacroPlayer(
         action_set=resolve_capabilities(["broker_inspection"]),
-        on_mismatch="recover",
-        recovery_runner=AsyncMock(side_effect=AssertionError("must not bypass guarded entry")),
+        on_mismatch="stop",
         delay_between_actions=0,
     )
     player.driver = driver

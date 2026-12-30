@@ -436,3 +436,97 @@ def test_missing_confirm_after_side_effect_is_unknown_not_blocked():
 
     assert result.status == "UNKNOWN_OUTCOME"
     assert result.steps_completed == 1
+
+
+def test_guarded_recovery_agent_rejects_coordinate_tap():
+    raw = _raw_state("Splash")
+    raw["a11y_tree"][0]["resourceId"] = "com.example:id/splash"
+    blocked = normalize_ui_state(raw)
+    driver = FakeDriver([blocked])
+    player = MacroPlayer(delay_between_actions=0)
+    player.driver = driver
+    agent = ScopedRecoveryAgent(player)
+    failed = {
+        "action_type": "tap_selector",
+        "selector": {"resource_id": "com.example:id/continue"},
+        "pre_state": {"phone_state": {"package": "com.example"}},
+    }
+
+    class FakeLLM:
+        def __init__(self):
+            self.responses = [
+                {"reason": "tap the tab", "action": "tap", "x": 60, "y": 40},
+                {"reason": "give up", "action": "needs_human"},
+            ]
+
+        async def achat(self, messages):
+            return SimpleNamespace(
+                message=SimpleNamespace(content=json.dumps(self.responses.pop(0)))
+            )
+
+    agent.llm = FakeLLM()
+    outcome = asyncio.run(
+        agent(
+            current_state=blocked,
+            divergence={"reason": "guarded tap target not ready", "phase": "guard"},
+            failed_step_index=0,
+            failed_step_action=failed,
+            remaining_actions=[failed],
+            guarded_step=True,
+            recovery_budget={"max_actions": 2, "max_seconds": 1},
+        )
+    )
+
+    assert outcome.status == "NEEDS_HUMAN"
+    assert driver.taps == []
+    actions = outcome.metadata.get("actions") or []
+    assert actions
+    assert "unsupported recovery action: 'tap'" in actions[0]["error"]
+
+
+def test_guarded_recovery_agent_never_marks_failed_step_completed():
+    expected = normalize_ui_state(_raw_state())
+    driver = FakeDriver([expected])
+    player = MacroPlayer(delay_between_actions=0)
+    player.driver = driver
+    checks = {"count": 0}
+
+    def evidence(action, next_action, state, *, completed):
+        checks["count"] += 1
+        if checks["count"] == 1:
+            return False, "not restored yet"
+        return True, "precondition restored"
+
+    player._recovery_rejoin_evidence = evidence
+    agent = ScopedRecoveryAgent(player)
+    failed = {
+        "action_type": "tap_selector",
+        "selector": {"resource_id": "com.example:id/continue"},
+        "pre_state": {"phone_state": {"package": "com.example"}},
+    }
+
+    class FakeLLM:
+        async def achat(self, messages):
+            return SimpleNamespace(
+                message=SimpleNamespace(
+                    content=json.dumps(
+                        {"reason": "done", "action": "done", "completed_step": True}
+                    )
+                )
+            )
+
+    agent.llm = FakeLLM()
+    outcome = asyncio.run(
+        agent(
+            current_state=expected,
+            divergence={"reason": "guarded tap target not ready", "phase": "guard"},
+            failed_step_index=0,
+            failed_step_action=failed,
+            remaining_actions=[failed],
+            guarded_step=True,
+            recovery_budget={"max_actions": 2, "max_seconds": 1},
+        )
+    )
+
+    assert outcome.status == "RECOVERED_TO_SAME_STEP"
+    assert outcome.metadata.get("completed_step") is False
