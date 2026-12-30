@@ -68,7 +68,7 @@ JSON 工作流在 `actions` 中使用 `action_type: "if_else"`，配置 `conditi
 
 ## 多台电脑开发
 
-代码走公开仓库。券商档案 `config/broker_profiles.yaml` 和 `workflows/` 的工作流定义走另一个**私有**仓库，由 `scripts/private_sync.sh` 同步，文件位置不变。这个仓库可以给多个项目共用，每个项目用自己的分支，本项目是 `mobilerun`。能读这个仓库的密钥可以读到所有分支。`config.yaml`、`config/schedules.yaml` 和各工作流的 `recovery/` 由每台电脑各自保留。交易密码 `config/credentials.yaml` 两边都不进，每台电脑手动拷贝一次。
+代码走公开仓库。券商档案 `config/broker_profiles.yaml`、`workflows/` 的工作流定义和各工作流的恢复经验 `recovery/` 走另一个**私有**仓库，由 `scripts/private_sync.sh` 同步，文件位置不变。这个仓库可以给多个项目共用，每个项目用自己的分支，本项目是 `mobilerun`。能读这个仓库的密钥可以读到所有分支。`config.yaml`、`config/schedules.yaml`、`config/credentials.yaml` 和 `config/credentials.key` 由每台电脑各自保留：私有仓库里有一份，只在新电脑第一次同步时用来起步，之后脚本不会发送、替换或删除它们。
 
 第一台电脑先建一个空的私有仓库，再执行（`init` 只做设置，不发送任何内容）：
 
@@ -85,10 +85,10 @@ git config core.hooksPath .githooks
 scripts/private_sync.sh init git@github.com:<you>/<private-repo>.git
 scripts/private_sync.sh                    # 在首次运行 mobilerun 之前执行；只接收的机器用 scripts/private_sync.sh pull
 uv sync --locked
-# 用隔空投送、scp 或密码管理器拷贝 config/credentials.yaml，再 chmod 600
+# 按这台电脑的情况修改 config.yaml 和 config/schedules.yaml（模型、设备地址、通知）
 ```
 
-日常换电脑前后各执行一次 `scripts/private_sync.sh`（提交本地改动、拉取、推送）。两台电脑改了同一个文件时会停下并列出文件，不覆盖任何一边。
+日常换电脑前后各执行一次 `scripts/private_sync.sh`（提交本地改动、拉取、推送）。两台电脑改了同一个文件时会停下并列出文件，不覆盖任何一边；恢复经验和发布记录只会追加，两边的内容都保留。新建工作流版本前先同步一次，否则两台电脑可能用到同一个版本号。
 
 只接收的机器（例如云主机）执行 `scripts/private_sync.sh pull`：拉取更新，不发送任何内容，只在本机改过的文件会列出来。给它配只读的 deploy key。同步会带上线上版本指针，下一次定时运行就会使用新版本，所以不要在交易时段拉取。
 

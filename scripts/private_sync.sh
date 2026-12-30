@@ -1,6 +1,6 @@
 #!/bin/sh
-# Sync gitignored local files (broker profiles, workflow definitions, local config,
-# credentials, and recovery lessons) between machines through a separate PRIVATE repo.
+# Sync gitignored local files (broker profiles, workflow definitions and recovery lessons)
+# between machines through a separate PRIVATE repo.
 # Its git dir is .private.git, so files stay in place and the public repo never sees them.
 # The repo can be shared: each project has a branch of its own.
 #
@@ -9,10 +9,13 @@
 #   scripts/private_sync.sh pull                      the same without the push, for a read-only machine
 #
 # Never synced: runs, reports, scheduler state, and other runtime artifacts.
+# Each machine keeps its own settings, listed in `own`. The repo holds one copy, which a new machine starts from;
+# after that this script never sends, replaces or deletes them.
 set -eu
 umask 077
 cd "$(dirname "$0")/.."
 branch=mobilerun
+own="config.yaml config/schedules.yaml config/credentials.yaml config/credentials.key"
 g() { git --git-dir=.private.git --work-tree=. -c user.name="$(hostname -s)" -c user.email=sync@localhost -c advice.mergeConflict=false "$@"; }
 
 mode=${1:-push}
@@ -37,25 +40,38 @@ if [ "$mode" = init ]; then
     exit
 fi
 
+synced_before=$(g rev-parse -q --verify "refs/remotes/origin/$branch" || true)
+# Both machines only ever append to these logs, so keep the lines of both.
+echo '*.jsonl merge=union' >.private.git/info/attributes
+
 list=$(mktemp)
 trap 'rm -f "$list"' EXIT
 {
     find config workflows \
         \( -name runs -o -name reports -o -name _schedules -o -name .locks -o -name local-inspection-tests \) -prune -o \
-        -type f ! -name '*.lock' ! -name .DS_Store -print0 2>/dev/null || true
-    for extra in config.yaml MIGRATION-LINUX.md; do
-        [ -f "$extra" ] && printf '%s\0' "$extra"
-    done
-    g ls-files -z
+        -type f ! -name '*.lock' ! -name .DS_Store $(printf '! -path %s ' $own) -print0 2>/dev/null || true
+    [ ! -f MIGRATION-LINUX.md ] || printf 'MIGRATION-LINUX.md\0'
+    g ls-files -z -- . $(printf ':!%s ' $own)
 } >"$list"
 # Empty on a new machine, where `add -A` without paths would stage the whole checkout.
 [ ! -s "$list" ] || g add -f -A --pathspec-from-file="$list" --pathspec-file-nul
 # One local commit on top of the last sync: a change that conflicted once must not be replayed after it was put right.
 if last=$(g merge-base HEAD "refs/remotes/origin/$branch" 2>/dev/null); then
     g reset -q --soft "$last"
+    g reset -q "$last" -- $own # an earlier version of this script committed these
 else
     g update-ref -d HEAD 2>/dev/null || true
+    [ -z "$(g ls-files -- $own)" ] || g rm -q --cached --ignore-unmatch -- $own
 fi
+# Tell git to leave each machine's own files alone. The order matters: once the patterns apply, git deletes a file
+# they exclude unless it is already marked to be skipped.
+for f in $own; do
+    [ -z "$(g ls-files -- "$f")" ] || g update-index --skip-worktree "$f"
+done
+{ echo '/*'; printf '!/%s\n' $own; } >.private.git/info/sparse-checkout
+g config sparse.expectFilesOutsideOfPatterns true
+g config core.sparseCheckoutCone false
+g config core.sparseCheckout true
 g diff --cached --quiet || g commit -q -m "sync from $(hostname -s)"
 
 # On its own line, so an unreachable repo stops here instead of looking like a missing branch.
@@ -73,6 +89,10 @@ if [ -n "$remote" ]; then
 elif [ "$mode" = pull ]; then
     echo "nothing to pull: $url has no branch $branch yet" >&2; exit 1
 fi
+mkdir -p config
+for f in $own; do
+    [ -n "$synced_before" ] || [ -e "$f" ] || g show "HEAD:$f" >"$f" 2>/dev/null || rm -f "$f"
+done
 if [ "$mode" = push ]; then
     g push -q origin "HEAD:refs/heads/$branch"
 elif [ "$(g rev-list --count FETCH_HEAD..HEAD)" != 0 ]; then
