@@ -11,15 +11,11 @@ export interface ChatItem {
   discarded?: boolean;
 }
 
-const SUGGESTIONS = [
-  "加上允许状态「待取件」，超时改成 15 秒，刷新 2 次",
-  "在当前步骤后面插入一个检查核对项，允许「已生效」「已完成」",
-];
-
 /** Sits under the steps it changes. A proposal is previewed on the track before anything is written. */
 export function AgentDock({
   items,
   target,
+  model,
   thinking,
   busy,
   onSend,
@@ -29,6 +25,8 @@ export function AgentDock({
   items: ChatItem[];
   /** What the request applies to, in words. */
   target: string;
+  /** The configured model; null when none is, so only the built-in rules answer. */
+  model: string | null | undefined;
   thinking: boolean;
   busy: boolean;
   onSend: (prompt: string) => Promise<void>;
@@ -38,7 +36,6 @@ export function AgentDock({
   const [input, setInput] = useState("");
   const [open, setOpen] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
@@ -69,20 +66,6 @@ export function AgentDock({
             </button>
           </header>
           <div className="agent-chat" ref={listRef} aria-live="polite">
-            {!items.length &&
-              SUGGESTIONS.map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  className="suggest"
-                  onClick={() => {
-                    setInput(s);
-                    inputRef.current?.focus();
-                  }}
-                >
-                  {s}
-                </button>
-              ))}
             {items.map((item) => {
               const p = item.proposal;
               return (
@@ -116,7 +99,6 @@ export function AgentDock({
       <div className="agent-box">
         <Icon name="sparkles" size={16} />
         <textarea
-          ref={inputRef}
           rows={1}
           name="agent-prompt"
           aria-label="描述你想怎么改"
@@ -131,6 +113,14 @@ export function AgentDock({
             }
           }}
         />
+        {model !== undefined && (
+          <span
+            className="agent-model"
+            title={model ? `当前模型：${model}，在 config.yaml 的 fast_agent 中配置` : "未配置模型，只能按内置规则修改"}
+          >
+            {model ?? "未配置模型"}
+          </span>
+        )}
         <button type="button" className="icon-btn send" title="发送 (Enter)" aria-label="发送" disabled={busy || !input.trim()} onClick={send}>
           <Icon name="arrowUp" size={16} />
         </button>

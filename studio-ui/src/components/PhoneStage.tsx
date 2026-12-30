@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { loadScreen, nextPlayed } from "../playback";
+import { loadScreen, nextPlayed, PACE, savedPace, savePace } from "../playback";
 import { viewStep } from "../stepView";
 import type { RunStepEvidence, StepCard } from "../types";
-import { Icon, Segmented } from "./ui";
+import { SecondsInput } from "./fields";
+import { Icon, Menu, Segmented } from "./ui";
 
 export interface Shot {
   phase: string;
@@ -119,14 +120,14 @@ interface ReplayProps {
   onFollow: () => void;
 }
 
-/** Every step gets the same time while playing, so the rhythm stays even. */
-const BEAT_MS = 700;
 /** Screens to have ready ahead of the one playing. */
 const AHEAD = 3;
 
 /** Run view: one phone that plays the run back, with the whole run under a scrubber. */
 export function RunReplay({ steps, shotsAt, empty, count, index, tones, onSeek, live, following, onFollow }: ReplayProps) {
   const [playing, setPlaying] = useState(false);
+  const [pace, setPace] = useState(savedPace);
+  const [settingPace, setSettingPace] = useState(false);
   const [pick, setPick] = useState<{ at: number; frame: number } | null>(null);
   const at = index ?? 0;
   const step = steps[at] ?? null;
@@ -165,7 +166,7 @@ export function RunReplay({ steps, shotsAt, empty, count, index, tones, onSeek, 
       return;
     }
     let current = true;
-    const beat = new Promise((done) => window.setTimeout(done, BEAT_MS));
+    const beat = new Promise((done) => window.setTimeout(done, pace * 1000));
     void Promise.all([beat, upNext && loadScreen(upNext)]).then(() => {
       if (!current) return;
       if (frame < end) setPick({ at, frame: end });
@@ -174,7 +175,7 @@ export function RunReplay({ steps, shotsAt, empty, count, index, tones, onSeek, 
     return () => {
       current = false;
     };
-  }, [playing, at, frame, end, nextAt, upNext, onSeek]);
+  }, [playing, pace, at, frame, end, nextAt, upNext, onSeek]);
 
   const toggle = () => {
     const over = !playing && frame >= end && nextAt < 0;
@@ -245,6 +246,47 @@ export function RunReplay({ steps, shotsAt, empty, count, index, tones, onSeek, 
           <span className="scrub-at">
             <strong>{at + 1}</strong> / {count}
           </span>
+          {!live && (
+            <div className="menu-anchor">
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="回放设置"
+                title={`回放设置：每步 ${pace} 秒`}
+                aria-haspopup="dialog"
+                aria-expanded={settingPace}
+                onClick={() => setSettingPace(true)}
+              >
+                <Icon name="gear" size={15} />
+              </button>
+              {settingPace && (
+                <Menu className="menu-right menu-up" role="dialog" label="回放设置" onClose={() => setSettingPace(false)}>
+                  <form
+                    className="pace"
+                    noValidate
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      setSettingPace(false);
+                    }}
+                  >
+                    <span>
+                      <label className="fld-label" htmlFor="playback-pace">每步间隔（秒）</label>
+                      <span className="fld-hint">可填 {PACE.min} 到 {PACE.max}</span>
+                    </span>
+                    <SecondsInput
+                      id="playback-pace"
+                      {...PACE}
+                      value={pace}
+                      onChange={(seconds) => {
+                        setPace(seconds);
+                        savePace(seconds);
+                      }}
+                    />
+                  </form>
+                </Menu>
+              )}
+            </div>
+          )}
         </footer>
       )}
     </section>

@@ -14,5 +14,26 @@ export function loadScreen(url: string): Promise<void> {
   return image.decode().catch(() => void held.delete(url));
 }
 
+/** Seconds each step stays on the phone while playing. */
+export const PACE = { min: 0.1, max: 60, step: 0.1 };
+const PACE_KEY = "mobilerun_studio_playback_seconds";
+
+export function savedPace(): number {
+  try {
+    const saved = Number(window.localStorage.getItem(PACE_KEY));
+    return saved >= PACE.min && saved <= PACE.max ? saved : 0.7;
+  } catch {
+    return 0.7;
+  }
+}
+
+export function savePace(seconds: number) {
+  try {
+    window.localStorage.setItem(PACE_KEY, String(seconds));
+  } catch {
+    // Private windows may refuse storage; the choice then lasts until the page is closed.
+  }
+}
+
 /** The next step the run went through, or -1. Steps on the branch not taken are passed over. */
 export const nextPlayed = (tones: string[], at: number) => tones.findIndex((tone, i) => i > at && tone !== "none" && tone !== "skipped");

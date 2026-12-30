@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { FieldMeta } from "../stepView";
 import { Field, Icon, Switch } from "./ui";
 
@@ -135,6 +135,42 @@ function JsonInput({
       />
       {broken && <div className="fld-error">JSON 格式不正确，修正后才能保存</div>}
     </>
+  );
+}
+
+/** Keeps what is being typed; only a number in range takes effect, and one above `max` counts as `max`. */
+export function SecondsInput({
+  value,
+  onChange,
+  id,
+  min = 1,
+  max = Infinity,
+  step,
+}: {
+  value: number;
+  onChange: (v: number) => void;
+  id?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+}) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText((prev) => (Number(prev) === value ? prev : String(value))), [value]);
+  return (
+    <input
+      id={id}
+      type="number"
+      className="inp"
+      min={min}
+      max={max === Infinity ? undefined : max}
+      step={step}
+      value={text}
+      onChange={(e) => {
+        setText(e.target.value);
+        if (Number(e.target.value) >= min) onChange(Math.min(max, Number(e.target.value)));
+      }}
+      onBlur={() => setText(String(value))}
+    />
   );
 }
 

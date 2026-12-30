@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import type { Tone } from "../runs";
 
 /* ---------- Dialog ---------- */
@@ -19,7 +19,8 @@ export function Modal({
   "aria-labelledby"?: string;
 }) {
   const ref = useRef<HTMLDialogElement | null>(null);
-  useEffect(() => {
+  // Closed while still on the page, or the browser cannot hand focus back.
+  useLayoutEffect(() => {
     const el = ref.current!;
     el.showModal();
     return () => el.close();
@@ -100,7 +101,9 @@ export function Menu({
     Array.from(ref.current?.querySelectorAll<HTMLElement>("[role=menuitem]:not(:disabled), [role=option]") ?? []);
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
-    (ref.current?.querySelector<HTMLElement>("input") ?? items()[0])?.focus();
+    const input = ref.current?.querySelector("input");
+    (input ?? items()[0])?.focus();
+    input?.select();
     return () => opener?.focus?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -119,7 +122,7 @@ export function Menu({
             e.preventDefault();
             e.stopPropagation();
             onClose();
-          } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !(e.target instanceof HTMLSelectElement)) {
+          } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !(e.target as Element).matches("select, input[type=number]")) {
             e.preventDefault();
             const list = items();
             const at = list.indexOf(document.activeElement as HTMLElement);
@@ -386,6 +389,10 @@ const ICON_PATHS = {
   refresh: ["M23 4v6h-6", "M1 20v-6h6", "M3.5 9a9 9 0 0114.9-3.4L23 10", "M1 14l4.6 4.4A9 9 0 0020.5 15"],
   sparkles: ["M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z", "M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"],
   sliders: ["M21 4h-7", "M10 4H3", "M21 12h-9", "M8 12H3", "M21 20h-5", "M12 20H3", "M14 2v4", "M8 10v4", "M16 18v4"],
+  gear: [
+    "M12.2 2h-.4a2 2 0 00-2 2v.2a2 2 0 01-1 1.7l-.4.3a2 2 0 01-2 0l-.2-.1a2 2 0 00-2.7.7l-.2.4a2 2 0 00.7 2.7l.2.1a2 2 0 011 1.7v.6a2 2 0 01-1 1.7l-.2.1a2 2 0 00-.7 2.7l.2.4a2 2 0 002.7.7l.2-.1a2 2 0 012 0l.4.3a2 2 0 011 1.7v.2a2 2 0 002 2h.4a2 2 0 002-2v-.2a2 2 0 011-1.7l.4-.3a2 2 0 012 0l.2.1a2 2 0 002.7-.7l.2-.4a2 2 0 00-.7-2.7l-.2-.1a2 2 0 01-1-1.7v-.6a2 2 0 011-1.7l.2-.1a2 2 0 00.7-2.7l-.2-.4a2 2 0 00-2.7-.7l-.2.1a2 2 0 01-2 0l-.4-.3a2 2 0 01-1-1.7V4a2 2 0 00-2-2z",
+    "M12 15a3 3 0 100-6 3 3 0 000 6z",
+  ],
   sidebar: ["M5 4h14a2 2 0 012 2v12a2 2 0 01-2 2H5a2 2 0 01-2-2V6a2 2 0 012-2z", "M9 4v16"],
   tap: ["M9 9l5 12 1.8-5.2L21 14z", "M7.2 2.2L8 5.1", "M5.1 8L2.2 7.2", "M14 4.1L12 6", "M6 12l-1.9 2"],
   input: ["M5 4h1a3 3 0 013 3 3 3 0 013-3h1", "M13 20h-1a3 3 0 01-3-3 3 3 0 01-3 3H5", "M5 16H4a2 2 0 01-2-2v-4a2 2 0 012-2h1", "M13 8h7a2 2 0 012 2v4a2 2 0 01-2 2h-7", "M9 7v10"],

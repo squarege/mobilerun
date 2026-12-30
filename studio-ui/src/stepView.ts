@@ -132,6 +132,8 @@ export const FIELDS: Record<string, FieldMeta> = {
   cold_start: { label: "冷启动", hint: "先关闭应用再打开", kind: "bool", fallback: true },
   settle_seconds: { label: "完成后等待（秒）", kind: "number", min: 0 },
   selector: { label: "目标控件", kind: "selector" },
+  opens: { label: "点击后应出现", hint: "没出现时关闭已知弹窗再点一次；不可逆步骤只等待，不重复点击", kind: "selector" },
+  opens_timeout: { label: "等待出现（秒）", kind: "number", min: 0, fallback: 10 },
   optional: { label: "控件未出现时跳过", kind: "bool", fallback: false },
   skip_when_visible: { label: "出现以下控件时跳过", kind: "json" },
   x: { label: "横坐标", kind: "number" },
@@ -195,7 +197,7 @@ export const FIELDS: Record<string, FieldMeta> = {
 const BASIC_FIELDS: Record<string, string[]> = {
   start_app: ["package", "cold_start"],
   stop_app: ["package"],
-  tap_selector: ["selector", "optional"],
+  tap_selector: ["selector", "opens", "optional"],
   tap: ["x", "y"],
   input_text: ["text", "clear"],
   input_node_text: ["source_selector", "clear"],

@@ -18,7 +18,8 @@ export function Sidebar({
   schedule,
   onSelect,
   onCreate,
-  onOpenSchedule,
+  onOpenGuide,
+  onToggleSchedule,
 }: {
   workflows: WorkflowListItem[];
   /** Null while the schedule page is open. */
@@ -27,7 +28,8 @@ export function Sidebar({
   schedule: { active: boolean; tone: Tone; text: string; dirty: boolean };
   onSelect: (id: string) => void;
   onCreate: () => void;
-  onOpenSchedule: () => void;
+  onOpenGuide: () => void;
+  onToggleSchedule: () => void;
 }) {
   const [query, setQuery] = useState("");
   const q = query.trim().toLowerCase();
@@ -35,11 +37,11 @@ export function Sidebar({
 
   return (
     <nav className="sidebar" aria-label="导航">
-      <p className="brand">
+      <button type="button" className="brand" title="查看工作原理" aria-haspopup="dialog" onClick={onOpenGuide}>
         <BrandMark /> Mobilerun Studio
-      </p>
+      </button>
 
-      <button type="button" className={`side-item${schedule.active ? " on" : ""}`} aria-current={schedule.active || undefined} onClick={onOpenSchedule}>
+      <button type="button" className={`side-item${schedule.active ? " on" : ""}`} aria-expanded={schedule.active} onClick={onToggleSchedule}>
         <Icon name="clock" size={16} />
         <span className="side-text">
           <span className="side-name">定时计划</span>

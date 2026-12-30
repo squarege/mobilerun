@@ -191,7 +191,9 @@ def describe_trial_spec(
             }
         )
 
-    profile_source = "broker_profiles" if "broker_inspection" in cap_names else None
+    # Paper trading has the capability for its guards but logs in to no broker.
+    needs_broker = "broker_inspection" in cap_names and "broker_name" in seen_params
+    profile_source = "broker_profiles" if needs_broker else None
     return {
         "profile_source": profile_source,
         "parameters": param_specs,
@@ -1507,6 +1509,7 @@ class WorkflowControlPlane:
                     "workflow_version": manifest.get("workflow_version"),
                     "draft_validation": bool(manifest.get("draft_validation")),
                     "device": manifest.get("device"),
+                    "broker_name": (manifest.get("parameters") or {}).get("broker_name"),
                     "started_at": manifest.get("started_at"),
                     "finished_at": manifest.get("finished_at"),
                     "status": result.get("status") or manifest.get("status") or "RUNNING",

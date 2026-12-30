@@ -38,39 +38,6 @@ const PROFILE_SOURCE_META: Record<string, { label: string; emptyHint: string }> 
   },
 };
 
-function fallbackTrialSpec(workflow: WorkflowDetail): WorkflowTrialSpec {
-  return {
-    profile_source: workflow.capabilities.includes("broker_inspection") ? "broker_profiles" : null,
-    parameters: Object.entries(workflow.parameters || {}).map(([name, raw]) => {
-      const spec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-      const label =
-        typeof spec.label === "string"
-          ? spec.label.trim()
-          : typeof spec.title === "string"
-            ? spec.title.trim()
-            : "";
-      const description =
-        typeof spec.description === "string"
-          ? spec.description.trim()
-          : typeof spec.note === "string"
-            ? spec.note.trim()
-            : typeof spec.hint === "string"
-              ? spec.hint.trim()
-              : "";
-      return {
-        name,
-        label,
-        description,
-        required: Boolean(spec.required),
-        default: spec.default != null ? String(spec.default) : null,
-        sensitive: /secret|password|token|key/i.test(name),
-        from_template: false,
-        from_schema: true,
-      };
-    }),
-  };
-}
-
 function readStoredProfile(source: string | null): string {
   if (!source) return "";
   try {
@@ -103,10 +70,7 @@ export const TrialDialog: React.FC<TrialDialogProps> = ({
   onClose,
   onStart,
 }) => {
-  const spec = useMemo(
-    () => workflow.trial_spec ?? fallbackTrialSpec(workflow),
-    [workflow]
-  );
+  const spec = workflow.trial_spec;
   const profileSource = spec.profile_source;
   const availableProfiles = useMemo(
     () => (profileSource ? profilesBySource[profileSource] ?? [] : []),

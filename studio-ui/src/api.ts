@@ -47,7 +47,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   listDevices: () => req<{ devices: DeviceInfo[] }>("./api/devices"),
-  listWorkflows: () => req<{ workflows: WorkflowListItem[] }>("./api/workflows"),
+  listWorkflows: () => req<{ workflows: WorkflowListItem[]; agent_model: string | null }>("./api/workflows"),
   createWorkflow: (payload: {
     id: string;
     name?: string;

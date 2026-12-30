@@ -7,6 +7,7 @@ import type {
   SchedulesPayload,
   WorkflowListItem,
 } from "../types";
+import { SecondsInput } from "./fields";
 import { Dialog, Disclosure, Field, Icon, Menu, Segmented, StatusDot, Switch, useReorder } from "./ui";
 
 interface SchedulePageProps {
@@ -215,25 +216,6 @@ function TimeInput({
         const n = normTime(text);
         if (TIME_RE.test(n)) setText(n);
       }}
-    />
-  );
-}
-
-function SecondsInput({ value, onChange, id }: { value: number; onChange: (v: number) => void; id?: string }) {
-  const [text, setText] = useState(String(value));
-  useEffect(() => setText((prev) => (Number(prev) === value ? prev : String(value))), [value]);
-  return (
-    <input
-      id={id}
-      type="number"
-      className="inp"
-      min={1}
-      value={text}
-      onChange={(e) => {
-        setText(e.target.value);
-        if (Number(e.target.value) >= 1) onChange(Number(e.target.value));
-      }}
-      onBlur={() => setText(String(value))}
     />
   );
 }

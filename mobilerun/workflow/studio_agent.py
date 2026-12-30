@@ -45,6 +45,25 @@ class StudioPatchAgent:
         self.model = model
         self.config_path = config_path
         self._llm = llm
+        self._llm_profile: Any = None
+
+    def _profile(self) -> Any:
+        # Read once, so the name on screen stays the model that is loaded.
+        if self._llm_profile is None:
+            profiles = ConfigLoader.load(self.config_path).llm_profiles
+            self._llm_profile = profiles.get("fast_agent") or next(iter(profiles.values()), None)
+        return self._llm_profile
+
+    def model_name(self) -> Optional[str]:
+        """The model that drafts edits, or None when only the built-in rules can answer."""
+        if self.provider and self.model:
+            return self.model
+        try:
+            profile = self._profile()
+        except Exception as exc:
+            logger.debug("StudioPatchAgent model unknown: %s", exc)
+            return None
+        return profile.model if profile else None
 
     def _try_load_llm(self) -> Any:
         if self._llm is not None:
@@ -53,10 +72,7 @@ class StudioPatchAgent:
             self._llm = load_llm(self.provider, model=self.model)
             return self._llm
         try:
-            config = ConfigLoader.load(self.config_path)
-            profile = config.llm_profiles.get("fast_agent") or next(
-                iter(config.llm_profiles.values()), None
-            )
+            profile = self._profile()
             if profile is None:
                 return None
             self._llm = load_llm(profile.provider, **profile.to_load_llm_kwargs())
@@ -194,7 +210,7 @@ class StudioPatchAgent:
                 "step_id": n["step_id"],
                 "node_kind": n["node_kind"],
                 "action_type": n["action_type"],
-                "title": n["title"],
+                "label": n["title"],
                 "summary": n["summary"],
                 "side_effect": n["side_effect"],
                 "expected_values": n["expected_values"],

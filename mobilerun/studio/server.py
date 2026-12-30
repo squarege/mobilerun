@@ -387,7 +387,9 @@ def create_studio_app(
 
     async def list_workflows(request: Request) -> JSONResponse:
         try:
-            return JSONResponse({"workflows": cp.list_workflows()})
+            return JSONResponse(
+                {"workflows": cp.list_workflows(), "agent_model": patch_agent.model_name()}
+            )
         except Exception as exc:
             return _handle_error(exc)
 

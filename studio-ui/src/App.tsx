@@ -3,6 +3,7 @@ import { api, ApiError } from "./api";
 import { AgentDock, type ChatItem } from "./components/AgentDock";
 import { BranchEditor } from "./components/BranchEditor";
 import { FlowRail } from "./components/FlowRail";
+import { HowItWorks } from "./components/HowItWorks";
 import { RunReplay, ScreenPreview, shotsOf } from "./components/PhoneStage";
 import { Elapsed, RunPanel } from "./components/RunPanel";
 import { SchedulePage } from "./components/SchedulePage";
@@ -39,6 +40,8 @@ interface ToastAction {
 type View = "compose" | "run" | "versions" | "schedule";
 const VIEWS: View[] = ["compose", "run", "versions", "schedule"];
 
+/** Below this width the sidebar covers the page instead of sitting beside it; matches styles.css. */
+const NARROW = window.matchMedia("(max-width: 760px)");
 const PANEL_WIDTH = { base: 340, min: 300, max: 640 };
 const STAGE_LABELS: Record<string, string> = { login: "预登录", place: "下单", cancel: "撤单", verify: "核验" };
 
@@ -59,7 +62,8 @@ type DialogState =
   | { kind: "cancelTrial"; id: string }
   | { kind: "deleteStep"; index: number }
   | { kind: "create" }
-  | { kind: "settings" };
+  | { kind: "settings" }
+  | { kind: "how" };
 
 /** `#view/workflow-id`, so a reload returns to the same place. */
 function readHash(): { view: View; id: string | null } {
@@ -70,12 +74,14 @@ function readHash(): { view: View; id: string | null } {
 /** A run older than the list the server returns still needs its one-line summary. */
 function summaryOf(run: RunDetail): RunSummary {
   const base = { steps_completed: 0, total_steps: 0, llm_calls: 0, recovery_attempts: 0, status: "RUNNING" };
-  return { ...base, ...run.manifest, ...run.result, run_id: run.run_id } as unknown as RunSummary;
+  const { broker_name } = (run.manifest.parameters ?? {}) as { broker_name?: string };
+  return { ...base, ...run.manifest, ...run.result, broker_name, run_id: run.run_id } as unknown as RunSummary;
 }
 
 export default function App() {
   const [workflows, setWorkflows] = useState<WorkflowListItem[]>([]);
   const [listLoaded, setListLoaded] = useState(false);
+  const [agentModel, setAgentModel] = useState<string | null>();
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedWfId, setSelectedWfId] = useState<string | null>(() => readHash().id);
   const [workflow, setWorkflow] = useState<WorkflowDetail | null>(null);
@@ -109,7 +115,13 @@ export default function App() {
   const [follow, setFollow] = useState(false);
   const following = follow && view === "run";
   const followingRef = useRef(false);
-  const [navOpen, setNavOpen] = useState(() => window.matchMedia("(min-width: 1241px)").matches);
+  /** Where closing the schedule page returns to. */
+  const viewBeforeSchedule = useRef<View>("compose");
+  useEffect(() => {
+    if (view !== "schedule") viewBeforeSchedule.current = view;
+  }, [view]);
+  const closeSchedule = () => setView(viewBeforeSchedule.current);
+  const [navOpen, setNavOpen] = useState(!NARROW.matches);
   const [panelOpen, setPanelOpen] = useState(false);
   const [panelWidth, setPanelWidth] = useState(PANEL_WIDTH.base);
 
@@ -286,6 +298,7 @@ export default function App() {
     async (preferWfId?: string, preferVersion?: number) => {
       const res = await api.listWorkflows();
       setWorkflows(res.workflows);
+      setAgentModel(res.agent_model);
       setListLoaded(true);
       const wanted = preferWfId || selectedWfIdRef.current;
       const targetId = res.workflows.find((w) => w.id === wanted)?.id ?? res.workflows[0]?.id ?? null;
@@ -573,10 +586,17 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [runningTrialId, fetchTrialLogs, applyTrialFinished, mergeTrialLogs]);
 
+  // Crossing the width where the sidebar would cover the page closes it, and docks it again on the way back.
+  useEffect(() => {
+    const onChange = () => setNavOpen(!NARROW.matches);
+    NARROW.addEventListener("change", onChange);
+    return () => NARROW.removeEventListener("change", onChange);
+  }, []);
+
   /* ---------------- actions ---------------- */
 
   const handleSelectWorkflow = async (wfId: string) => {
-    if (window.matchMedia("(max-width: 1240px)").matches) setNavOpen(false);
+    if (NARROW.matches) setNavOpen(false);
     setView((v) => (v === "schedule" ? "compose" : v));
     if (wfId === selectedWfId) return;
     setSelectedWfId(wfId);
@@ -1085,12 +1105,11 @@ export default function App() {
 
   const startTrial = () => {
     const spec = workflow?.trial_spec;
-    const usesProfiles = Boolean(spec?.profile_source || workflow?.capabilities.includes("broker_inspection"));
-    if (!usesProfiles && !spec?.parameters?.length) {
+    if (!spec?.profile_source && !spec?.parameters.length) {
       void handleTrialRun();
       return;
     }
-    if (usesProfiles) void refreshTrialProfiles();
+    if (spec.profile_source) void refreshTrialProfiles();
     setDialog({ kind: "trial" });
   };
 
@@ -1175,6 +1194,7 @@ export default function App() {
             key={workflow.id}
             items={chatItems}
             target={step ? `第 ${step.index + 1} 步，或整个流程` : "这个流程"}
+            model={agentModel}
             thinking={thinking}
             busy={busy}
             onSend={handleSendAgentPrompt}
@@ -1391,8 +1411,10 @@ export default function App() {
         }}
         onSelect={(id) => void handleSelectWorkflow(id)}
         onCreate={() => setDialog({ kind: "create" })}
-        onOpenSchedule={() => {
-          if (window.matchMedia("(max-width: 1240px)").matches) setNavOpen(false);
+        onOpenGuide={() => setDialog({ kind: "how" })}
+        onToggleSchedule={() => {
+          if (NARROW.matches) setNavOpen(false);
+          if (view === "schedule") return closeSchedule();
           setView("schedule");
           void refreshSchedules();
         }}
@@ -1412,6 +1434,9 @@ export default function App() {
               )}
               <button type="button" className="icon-btn push" title="重新读取配置与运行状态" aria-label="刷新" disabled={schedulesLoading} onClick={() => void refreshSchedules()}>
                 <Icon name="refresh" size={15} />
+              </button>
+              <button type="button" className="icon-btn" title="关闭" aria-label="关闭定时计划" onClick={closeSchedule}>
+                <Icon name="x" size={15} />
               </button>
             </>
           ) : (
@@ -1581,6 +1606,7 @@ export default function App() {
       )}
 
       {/* ---------- Dialogs ---------- */}
+      {dialog?.kind === "how" && <HowItWorks model={agentModel} onClose={() => setDialog(null)} />}
       {dialog?.kind === "trial" && workflow && (
         <TrialDialog
           workflow={workflow}

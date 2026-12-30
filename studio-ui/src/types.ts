@@ -84,7 +84,7 @@ export interface WorkflowDetail {
   entry_check: Record<string, unknown>;
   completion_check: Record<string, unknown>;
   validation: ValidationReport;
-  trial_spec?: WorkflowTrialSpec;
+  trial_spec: WorkflowTrialSpec;
   nodes: StepCard[];
   branches: WorkflowBranch[];
   draft_history: Array<{
@@ -186,6 +186,7 @@ export interface RunSummary {
   workflow_version: number;
   draft_validation: boolean;
   device: string | null;
+  broker_name?: string | null;
   started_at: number;
   finished_at?: number;
   status: string;

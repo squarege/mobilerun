@@ -189,7 +189,7 @@ function RunLine({ run, live }: { run: RunSummary; live?: boolean }) {
     <span className="run-line">
       <StatusDot tone={runTone(run.status)} />
       <span>
-        <strong>{runStatusLabel(run.status)}</strong>
+        <strong>{runStatusLabel(run.status)}{run.broker_name && ` · ${run.broker_name}`}</strong>
         <span className="muted-text">
           {formatWhen(run.started_at)} · v{run.workflow_version}
           {live ? <> · <Elapsed from={run.started_at} /></> : run.finished_at ? ` · ${formatDuration(run.finished_at - run.started_at)}` : ""}

@@ -23,6 +23,7 @@ from mobilerun.macro.replay import MacroPlayer
 from mobilerun.macro.state import MACRO_SCHEMA_VERSION
 from mobilerun.studio.server import create_studio_app
 from mobilerun.workflow.cli import workflow_cli
+from mobilerun.workflow.control_plane import WorkflowControlPlane
 from mobilerun.workflow.registry import WorkflowRegistry
 
 PKG = "com.example.logistics"
@@ -1070,6 +1071,15 @@ def test_studio_generic_trial_profiles_and_params(tmp_path):
     )
     assert verify_wf["trial_spec"]["profile_source"] == "broker_profiles"
 
+    # Paper trading uses the broker guards but logs in to no broker, so there is none to choose
+    paper_wf = cp.create_workflow(
+        "paper-trade",
+        name="Paper Trade Demo",
+        capabilities=["broker_inspection"],
+        steps=[{"action_type": "input_text", "text": "600000", "pre_state": {}}],
+    )
+    assert paper_wf["trial_spec"] == {"profile_source": None, "parameters": []}
+
     recorded_calls: list[dict] = []
 
     async def fake_run(wf_id, **kwargs):
@@ -1207,3 +1217,32 @@ def test_studio_trial_defaults_divergence_from_workflow_policy(tmp_path):
             time.sleep(0.02)
         assert registry.run.await_args.kwargs["on_divergence"] == "recover"
         assert started.json()["on_divergence"] == "recover"
+
+
+def test_model_shown_in_studio_is_the_one_the_assistant_uses(tmp_path, monkeypatch):
+    profiles = {"manager": SimpleNamespace(model="other"), "fast_agent": SimpleNamespace(model="drafting-model")}
+    monkeypatch.setattr(
+        "mobilerun.workflow.studio_agent.ConfigLoader.load", lambda _path: SimpleNamespace(llm_profiles=profiles)
+    )
+
+    def shown(**options):
+        app = create_studio_app(tmp_path / "workflows", startup_token="", **options)
+        return TestClient(app).get("/api/workflows").json()["agent_model"]
+
+    assert shown() == "drafting-model"
+    assert shown(provider="OpenAILike", model="picked") == "picked"
+
+
+def test_run_list_names_the_broker_and_no_other_parameter(tmp_path):
+    runs = tmp_path / "inspection/runs/2026-04-08"
+    for run_id, params in (
+        ("2026-04-08_00-01-00_paper", {}),
+        ("2026-04-08_00-02-00_broker", {"broker_name": "AlphaBroker", "password_secret_id": "ref-1"}),
+    ):
+        (runs / run_id).mkdir(parents=True)
+        (runs / run_id / "manifest.json").write_text(json.dumps({"run_id": run_id, "parameters": params}))
+
+    rows = WorkflowControlPlane(tmp_path).list_runs("inspection")
+
+    assert [row["broker_name"] for row in rows] == ["AlphaBroker", None]
+    assert "ref-1" not in json.dumps(rows)
