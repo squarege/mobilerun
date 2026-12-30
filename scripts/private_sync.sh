@@ -1,16 +1,16 @@
 #!/bin/sh
-# Sync gitignored local files (broker profiles, workflow definitions) between machines through a
-# separate PRIVATE repo. Its git dir is .private.git, so files stay in place and the
-# public repo never sees them. The repo can be shared: each project has a branch of its own.
+# Sync gitignored local files (broker profiles, workflow definitions, local config,
+# credentials, and recovery lessons) between machines through a separate PRIVATE repo.
+# Its git dir is .private.git, so files stay in place and the public repo never sees them.
+# The repo can be shared: each project has a branch of its own.
 #
 #   scripts/private_sync.sh init <private-repo-url>   once per machine, sends nothing
 #   scripts/private_sync.sh                           commit local changes, pull, push
 #   scripts/private_sync.sh pull                      the same without the push, for a read-only machine
 #
-# Never synced: credentials (copy config/credentials.yaml by hand), runs, reports, scheduler state.
-# Each machine keeps its own config.yaml (model address and key), config/schedules.yaml (phone, on/off)
-# and recovery lessons, which it writes while running and which quote account screens.
+# Never synced: runs, reports, scheduler state, and other runtime artifacts.
 set -eu
+umask 077
 cd "$(dirname "$0")/.."
 branch=mobilerun
 g() { git --git-dir=.private.git --work-tree=. -c user.name="$(hostname -s)" -c user.email=sync@localhost -c advice.mergeConflict=false "$@"; }
@@ -41,8 +41,11 @@ list=$(mktemp)
 trap 'rm -f "$list"' EXIT
 {
     find config workflows \
-        \( -name runs -o -name reports -o -name _schedules -o -name .locks -o -name local-inspection-tests -o -name recovery \) -prune -o \
-        -type f ! -name 'credentials*' ! -name schedules.yaml ! -name '*.lock' ! -name .DS_Store -print0 2>/dev/null || true
+        \( -name runs -o -name reports -o -name _schedules -o -name .locks -o -name local-inspection-tests \) -prune -o \
+        -type f ! -name '*.lock' ! -name .DS_Store -print0 2>/dev/null || true
+    for extra in config.yaml MIGRATION-LINUX.md; do
+        [ -f "$extra" ] && printf '%s\0' "$extra"
+    done
     g ls-files -z
 } >"$list"
 # Empty on a new machine, where `add -A` without paths would stage the whole checkout.
